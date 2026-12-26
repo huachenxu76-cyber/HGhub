@@ -1,13 +1,24 @@
 #!/usr/bin/env bash
 set -euo pipefail
 export PATH="$ANDROID_HOME/cmdline-tools/latest/bin:$ANDROID_HOME/platform-tools:$ANDROID_HOME/emulator:$PATH"
+export ANDROID_USER_HOME="$HOME/.android"
+export ANDROID_EMULATOR_HOME="$ANDROID_USER_HOME"
+export ANDROID_AVD_HOME="$ANDROID_USER_HOME/avd"
+mkdir -p "$ANDROID_AVD_HOME"
+echo "$ANDROID_HOME/platform-tools" >> "$GITHUB_PATH"
+echo "$ANDROID_HOME/emulator" >> "$GITHUB_PATH"
 image="system-images;android-35;google_apis;x86_64"
 test -c /dev/kvm
 command -v setfacl >/dev/null || sudo apt-get install -y acl
 sudo setfacl -m "u:$USER:rw" /dev/kvm
 test -w /dev/kvm
 sdkmanager --install "emulator" "platform-tools" "$image" > "$RUNNER_TEMP/sdk.log" 2>&1 || { tail -10 "$RUNNER_TEMP/sdk.log"; exit 1; }
-echo no | avdmanager create avd -n hgtest -k "$image" -d pixel_5 --force
+echo no | avdmanager create avd -n hgtest -k "$image" -d pixel_5 --force --path "$ANDROID_AVD_HOME/hgtest.avd"
+test -s "$ANDROID_AVD_HOME/hgtest.avd/config.ini"
+if [[ ! -f "$ANDROID_AVD_HOME/hgtest.ini" ]]; then
+  printf 'avd.ini.encoding=UTF-8\npath=%s\ntarget=android-35\n' "$ANDROID_AVD_HOME/hgtest.avd" > "$ANDROID_AVD_HOME/hgtest.ini"
+fi
+emulator -list-avds | grep -Fx hgtest
 adb start-server
 emulator -avd hgtest -no-window -no-audio -gpu swiftshader_indirect -no-boot-anim -no-snapshot -memory 3000 -cores 2 -camera-front none -camera-back none >"$RUNNER_TEMP/emulator.log" 2>&1 &
 pid=$!
