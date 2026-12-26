@@ -1,0 +1,53 @@
+name: Android home check
+on:
+  push:
+    branches: [fix/android-home-503]
+    paths: ['.github/workflows/android-home.yml', 'ci/**', 'src-tauri/src/**']
+permissions:
+  contents: read
+jobs:
+  guest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check guest homepage and first detail on built-in lines
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import json,re,urllib.request as http,urllib.error
+          src=Path('src-tauri/src')
+          lines=(src/'lines.rs').read_text().split('pub const FIXED:')[1].split('];')[0]
+          origins=re.findall(r'"(https://[^"/]+)"', lines)
+          assert len(origins)==2
+          ua=re.search(r'pub const UA: &str =\s*"([^"]+)"',(src/'net.rs').read_text())[1]
+          class Strict(http.HTTPRedirectHandler):
+              def redirect_request(self,*a):return None
+          def fetch(origin,path):
+              envelope=dict(method='GET',path=path,body='',content_type='')
+              req=http.Request(origin+'/api/edge/request',json.dumps(envelope).encode(),headers={'Content-Type':'application/json','Accept':'application/json','Referer':origin+'/','User-Agent':ua})
+              try:
+                  with http.build_opener(Strict).open(req,timeout=12) as r:
+                      body=r.read(2*1024*1024)
+                      print('response',r.status,'json',r.headers.get_content_type() in ('application/json','text/json'),'bytes',len(body))
+                      v=json.loads(body)
+                      return v['data'] if v.get('status')==1 else {}
+              except urllib.error.HTTPError as e: print('HTTP',e.code)
+              except Exception as e: print(type(e).__name__)
+              return {}
+          passed=False
+          for num,origin in enumerate(origins,1):
+              print('Built-in line',num)
+              v=fetch(origin,'/api/videos?page=1&size=10')
+              items=(v or {}).get('items') or []
+              if not items:continue
+              i=items[0].get('id')
+              if type(i)!=int or i<=0:continue
+              detail=fetch(origin,'/api/videos/'+str(i))
+              if detail and detail.get('id')==i and detail.get('title'):
+                  print('Nonempty feed and matching detail',len(items))
+                  passed=True
+          if not passed: raise SystemExit('Guest feed did not pass on built-in lines')
+          PY
