@@ -59,7 +59,7 @@ jobs:
             "$signer" verify --print-certs "$apk" | grep -i -F 'certificate SHA-256 digest: e9eeb01c794457b71d683a1044f63b622c8416085e7350a3ba8a0aec25891c28'
             sha256sum "$apk"
           done
-          python3 ci/android_smoke.py --old "$old" "$new" --runs 2 --timeout 105 --require-playback
+          python3 ci/android_smoke.py --old "$old" "$new" --runs 2 --timeout 220 --require-playback
       - name: Stop disposable emulator
         if: always()
         run: timeout 12 adb emu kill || true

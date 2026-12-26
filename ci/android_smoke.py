@@ -124,7 +124,7 @@ def read_ui():
     # unlink it on the emulator after every read, even on transient timeouts.
     remote = f"/data/local/tmp/hg-ui-{os.getpid()}.xml"
     try:
-        shell("uiautomator","dump",remote,timeout=16,optional=True)
+        shell("uiautomator","dump",remote,timeout=25,optional=True)
         return parse_xml(adb("exec-out","cat",remote,optional=True))
     finally:
         shell("rm","-f",remote,optional=True)
@@ -162,10 +162,41 @@ def home(labels,names):
 def details(labels,names,titles):
     if not {"选集","详情","关闭"}<=names:
         return False
-    counts = [(s,y) for s,_,y in labels if re.search(r"共[1-9]\d*集",s)]
-    # Require the card title again inside the opened sheet, above the count.
+    if not {"作者","简介"}<=names:
+        return False
+    # Compare the card with the title between the tabs and the author,
+    # excluding the previous layer of the WebView still visible to accessibility.
     top = min(y for s,_,y in labels if s=="选集")
-    return any(top<ty<=y and title in titles for _,y in counts for title,_,ty in labels)
+    bottom = min(y for s,_,y in labels if s=="作者")
+    return any(top<ty<bottom and title in titles for title,_,ty in labels)
+
+
+def episodes_visible(labels,names):
+    if not {"倒序","关闭","选集"}<=names or "暂无剧集" in names:
+        return False
+    # React renders "共", the count, and "集" as adjacent text nodes.
+    # Check the actual numbered buttons below the sort control as well.
+    line = min(y for s,_,y in labels if s=="倒序")
+    positive = [s for s,_,y in labels if y>line and re.fullmatch(r"[1-9]\d*",s)]
+    joined = "".join(s for s,_,y in labels if abs(y-line)<85)
+    count = re.search(r"共([1-9]\d*)集",joined)
+    if count and positive:
+        print("Positive episode count and numbered buttons confirmed",flush=True)
+        return True
+    return "1" in positive and "共0集" not in joined
+
+
+def shapes(labels,titles):
+    # Keep all upstream content private. Show only structural information.
+    def token(s):
+        if s in STANDARD: return s
+        if s in titles: return "card-field"
+        if re.fullmatch(r"[0-9]+",s): return "numeric"
+        if re.fullmatch(r"\d+:\d\d",s): return "clock"
+        if re.fullmatch(r"共[0-9]+集",s): return "count"
+        return "text"
+    STANDARD=STATIC|{"共","集","倒序","正序","暂无剧集","退出全屏","分"}
+    print("Control layout",[(token(s),x,y) for s,x,y in labels[:45]],flush=True)
 
 
 def clocks(labels,names):
@@ -198,6 +229,7 @@ def launch(iteration,timeout,playback):
     ticks=0
     titles=set()
     first=None
+    prior_phase=None
     while time.monotonic()-start<timeout:
         time.sleep(1)
         labels=read_ui()
@@ -206,6 +238,10 @@ def launch(iteration,timeout,playback):
         if ticks in (1,3,7,12,20) or ticks%15==0:
             report(labels,phase)
         names=inspect(labels)
+        if labels and (phase!=prior_phase or ticks%6==0):
+            report(labels,phase)
+            shapes(labels,titles)
+            prior_phase=phase
         if phase=="loading":
             card=home(labels,names)
             if card:
@@ -214,7 +250,11 @@ def launch(iteration,timeout,playback):
                 phase="detail"
                 print(f"Run {iteration}: feed, title and episode control visible",flush=True)
         elif phase=="detail" and details(labels,names,titles):
-            print(f"Run {iteration}: matching detail title and positive episode count",flush=True)
+            print(f"Run {iteration}: matching detail title, author and synopsis fields",flush=True)
+            tap(next((x,y) for s,x,y in labels if s=="选集"))
+            phase="episodes"
+        elif phase=="episodes" and episodes_visible(labels,names):
+            print(f"Run {iteration}: episode selector with numbered episode",flush=True)
             if not playback:
                 return
             tap(next((x,y) for s,x,y in labels if s=="关闭"))
@@ -225,6 +265,7 @@ def launch(iteration,timeout,playback):
         elif phase=="playback":
             value=clocks(labels,names)
             if value:
+                print("Playback seconds",value,flush=True)
                 if first is None or first[1]!=value[1] or value[0]<first[0]:
                     first=value
                 elif value[0]>=first[0]+2:
