@@ -16,8 +16,8 @@ pub const FIXED: [(&str, &str); 2] = [
 const PUBLISH_PAGE: &str = "https://huangguoai.pages.dev/";
 /// 镜像列表上限（子域 × 域名是笛卡尔积，界面只展示这么多）
 const MIRROR_MAX: usize = 60;
-/// 手动检测只允许内置站点和本次运行已从原发布页读到的镜像。
-static PUBLISHED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+/// 单条线路探测超时
+const PROBE_TIMEOUT: Duration = Duration::from_secs(8);
 
 pub fn fixed() -> Value {
     json!(FIXED
@@ -26,21 +26,33 @@ pub fn fixed() -> Value {
         .collect::<Vec<_>>())
 }
 
-/// 用户打开线路面板，或游客首页的内置线路均不可用时，读取发布页。
+/// 拉地址发布页 → 解析 publish.js → 拼出镜像地址。只在用户点开「线路」时调用。
 pub async fn mirrors() -> Result<Value, String> {
     let html = get_text(PUBLISH_PAGE).await?;
     let js_rel = script_src(&html).unwrap_or_else(|| "publish.js".to_string());
     let js_url = absolute(PUBLISH_PAGE, &js_rel);
     let js = get_text(&js_url).await?;
 
+    let high_speed = js_array(&js, "var highSpeedUrls");
     let domains = js_array(&js, "var urls");
     let subs = js_array(&js, "var subdomains");
-    if domains.is_empty() {
+    if domains.is_empty() && high_speed.is_empty() {
         return Err("地址发布页格式有变化：没找到镜像域名".to_string());
     }
 
     let mut items: Vec<Value> = Vec::new();
     let mut seen = std::collections::HashSet::new();
+    for raw in high_speed {
+        if let Some(origin) = crate::net::normalize_base(&raw) {
+            if let Ok(u) = url::Url::parse(&origin) {
+                if let Some(host) = u.host_str() {
+                    if seen.insert(host.to_string()) {
+                        items.push(json!({ "url": origin, "host": host }));
+                    }
+                }
+            }
+        }
+    }
     'outer: for domain in domains {
         let domain = domain.trim_end_matches('/').to_string();
         if domain.is_empty() {
@@ -65,57 +77,77 @@ pub async fn mirrors() -> Result<Value, String> {
         return Err("地址发布页里没有可用的镜像地址".to_string());
     }
 
-    if let Ok(mut published) = PUBLISHED.lock() {
-        *published = items.iter()
-            .filter_map(|row| row["url"].as_str().and_then(crate::net::normalize_base))
-            .collect();
-    }
     Ok(json!({ "source": PUBLISH_PAGE, "script": js_url, "items": items }))
 }
 
-fn probe_targets(urls: &[String], published: &[String]) -> Option<Vec<String>> {
-    if urls.is_empty() || urls.len() > FIXED.len() {
-        return None;
-    }
-    let mut targets = Vec::new();
-    for raw in urls {
-        let addr = crate::net::normalize_base(raw)?;
-        let parsed = crate::network_policy::parse_target_with_mode(&addr, true).ok()?;
-        if parsed.domain().is_none() || parsed.port().is_some() || targets.contains(&addr) {
-            return None;
-        }
-        if !FIXED.iter().any(|&(_, host)| host == addr.as_str())
-            && !(urls.len() == 1 && published.contains(&addr))
-        {
-            return None;
-        }
-        targets.push(addr);
-    }
-    Some(targets)
-}
-
-/// 和首页使用同一接口与校验，不以网页根目录的状态码判断可用性。
-/// 可手动检测两条固定线路，镜像每次仅允许用户选中的一条。检测不触发换线。
+/// 可达性探测（并发 6 条一组）。只报结果，不做自动切换。
 pub async fn probe(urls: Vec<String>) -> Value {
-    let targets = PUBLISHED.lock().ok().and_then(|p| probe_targets(&urls, &p));
-    let Some(targets) = targets else { return json!([]) };
-    let mut out = Vec::new();
-    for (url, origin) in urls.into_iter().zip(targets) {
-        let started = Instant::now();
-        let result = crate::api::feed_once(&origin, "/api/videos?page=1&size=10").await;
-        let ms = started.elapsed().as_millis() as u64;
-        let row = match result {
-            Ok(_) => json!({ "url": url, "ok": true, "ms": ms }),
-            Err(e) => {
-                let status = e.strip_prefix("HTTP ")
-                    .and_then(|s| s.split_whitespace().next())
-                    .and_then(|s| s.parse::<u16>().ok());
-                json!({ "url": url, "ok": false, "ms": ms, "status": status, "error": "未取得有效首页数据" })
+    let mut out: Vec<Value> = Vec::new();
+    for chunk in urls.chunks(6) {
+        let mut handles = Vec::new();
+        for u in chunk {
+            let u = u.clone();
+            handles.push(tokio::spawn(async move { probe_one(u).await }));
+        }
+        for h in handles {
+            if let Ok(v) = h.await {
+                out.push(v);
             }
-        };
-        out.push(row);
+        }
     }
     json!(out)
+}
+
+async fn probe_one(url: String) -> Value {
+    let started = Instant::now();
+    let Some(origin) = crate::net::normalize_base(&url) else {
+        return json!({ "url": url, "ok": false, "ms": 0, "error": "线路地址无效" });
+    };
+    let probe_res = tokio::time::timeout(PROBE_TIMEOUT, async {
+        match crate::edge_crypto::try_public_json(
+            &origin,
+            "GET",
+            "/api/videos?page=1&size=1",
+            "",
+            "",
+        )
+        .await
+        {
+            Ok(Some(res)) => Ok(res),
+            Ok(None) => {
+                crate::edge_crypto::call_encrypted(
+                    &origin,
+                    crate::edge_crypto::EdgeScope::Public,
+                    "GET",
+                    "/api/videos?page=1&size=1",
+                    "",
+                    "",
+                    None,
+                )
+                .await
+            }
+            Err(e) => Err(e),
+        }
+    })
+    .await;
+    let ms = started.elapsed().as_millis() as u64;
+    match probe_res {
+        Ok(Ok(res)) => {
+            let ok = res.value.get("status").and_then(Value::as_i64) == Some(1);
+            json!({ "url": url, "ok": ok, "status": res.status_code, "ms": ms })
+        }
+        Ok(Err(e)) => {
+            let status = e
+                .strip_prefix("HTTP ")
+                .and_then(|s| s.split_whitespace().next())
+                .and_then(|s| s.parse::<u16>().ok());
+            match status {
+                Some(code) => json!({ "url": url, "ok": false, "status": code, "ms": ms, "error": e }),
+                None => json!({ "url": url, "ok": false, "ms": ms, "error": e }),
+            }
+        }
+        Err(_) => json!({ "url": url, "ok": false, "ms": ms, "error": "请求超时" }),
+    }
 }
 
 async fn get_text(url: &str) -> Result<String, String> {
@@ -235,20 +267,6 @@ var foreverUrls = [
 "#;
 
     #[test]
-    fn probe_limits_fixed_and_published_routes() {
-        let fixed: Vec<String> = FIXED.iter().map(|&(_, v)| v.to_string()).collect();
-        let mirrors = vec!["https://one.example".to_owned(), "https://two.example".to_owned()];
-        assert_eq!(probe_targets(&fixed, &mirrors), Some(fixed.clone()));
-        assert_eq!(probe_targets(&mirrors[..1], &mirrors), Some(mirrors[..1].to_vec()));
-        assert!(probe_targets(&mirrors, &mirrors).is_none());
-        assert!(probe_targets(&mirrors[..1], &[]).is_none());
-        for url in ["http://one.example", "https://127.0.0.1", "https://one.example/path"] {
-            let input = vec![url.to_owned()];
-            assert!(probe_targets(&input, &input).is_none());
-        }
-    }
-
-    #[test]
     fn parses_publish_js_arrays() {
         assert_eq!(js_array(SAMPLE, "var urls"), vec!["xxbgwypx.cc/"]);
         assert_eq!(js_array(SAMPLE, "var subdomains"), vec!["thu", "pku"]);
@@ -294,12 +312,14 @@ var foreverUrls = [
     #[tokio::test]
     #[ignore = "联网测试：探测上游线路连通性，手动用 --ignored 运行"]
     async fn probe_live() {
-        let urls = FIXED.iter().map(|&(_, v)| v.to_string()).collect();
-        let rows = probe(urls).await;
-        let rows = rows.as_array().expect("probe results");
-        assert_eq!(rows.len(), FIXED.len());
-        for (index, row) in rows.iter().enumerate() {
-            println!("fixed {} ok={} status={} ms={}", index + 1, row["ok"], row["status"], row["ms"]);
-        }
+        let urls = vec![
+            "https://huangguoai.com".to_string(),
+            "https://huangguoai.ai".to_string(),
+            "https://thu.xxbgwypx.cc".to_string(),
+        ];
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&probe(urls).await).expect("json")
+        );
     }
 }

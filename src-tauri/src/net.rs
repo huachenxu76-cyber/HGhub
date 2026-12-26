@@ -97,6 +97,7 @@ pub fn set_base(url: &str) -> Result<String, String> {
         let _ = std::fs::write(path, json!({ "base": next }).to_string());
     }
     if previous != next {
+        crate::edge_crypto::clear_sessions();
         crate::playback_log::record(
             "line.changed",
             json!({
@@ -161,7 +162,7 @@ fn cached_client(cache: &ClientCache, key: &str, now: Instant) -> Option<Arc<req
 
 /// 缓存按模式、主机和端口隔离；有效期内仅复用已经检查并固定地址的客户端。
 /// 到期后重新检查全部 DNS 答案，不使用旧连接绕过新的目标检查。
-async fn client_for(raw: &str) -> Result<(url::Url, Arc<reqwest::Client>), String> {
+pub(crate) async fn client_for(raw: &str) -> Result<(url::Url, Arc<reqwest::Client>), String> {
     let strict = network_policy::strict_security();
     let target = network_policy::parse_target_with_mode(raw, strict)?;
     let host = target.host_str().ok_or("目标缺少主机名")?;
@@ -197,6 +198,7 @@ pub fn refresh_client() {
     if let Ok(mut cache) = CLIENTS.lock() {
         cache.clear();
     }
+    crate::edge_crypto::clear_sessions();
 }
 
 /// 不可信 GET 的统一入口；自动重定向被关闭，每一跳重新检查 URL、DNS 并固定解析地址。
@@ -464,29 +466,13 @@ fn edge_redirect_target(
     network_policy::redirect_target(current, location)
 }
 
-/// 业务请求：走边缘信封。
+/// 业务请求：优先走新版分域加密通道（`dx150-edge-v1` / `public` JSON 直通），若目标节点返回 404 或不在分域表中则回退旧边缘信封。
 pub async fn edge(
     origin: &str,
     method: &str,
     path: &str,
     body: Option<Value>,
     token: Option<&str>,
-) -> Result<Value, String> {
-    edge_request(origin, method, path, body, token, true).await
-}
-
-/// 首页故障恢复自行控制时间和候选线路，不在单个站点连试三次。
-pub(crate) async fn guest_get_once(origin: &str, path: &str) -> Result<Value, String> {
-    edge_request(origin, "GET", path, None, None, false).await
-}
-
-async fn edge_request(
-    origin: &str,
-    method: &str,
-    path: &str,
-    body: Option<Value>,
-    token: Option<&str>,
-    retry: bool,
 ) -> Result<Value, String> {
     let cur = normalize_base(origin).ok_or("业务请求必须使用安全 HTTPS 线路")?;
     if network_policy::strict_security()
@@ -513,9 +499,10 @@ async fn edge_request(
         "content_type": ctype,
     });
 
-    let url = format!("{cur}/api/edge/request");
+    let legacy_url = format!("{cur}/api/edge/request");
     let referer = format!("{cur}/");
     let token = token.map(|s| s.to_string());
+    let scope = crate::edge_crypto::resolve_scope(method, path);
 
     static NEXT_EDGE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let request = NEXT_EDGE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -530,14 +517,18 @@ async fn edge_request(
     // 取播放地址的 POST 没有副作用，和 GET 一样允许重试
     let can_retry = (method.eq_ignore_ascii_case("GET") && body.is_none())
         || (method.eq_ignore_ascii_case("POST") && operation == "play");
-    let value = with_retry(retry && can_retry, || {
+    let value = with_retry(can_retry, || {
         attempt += 1;
         let attempt = attempt;
         let envelope = envelope.clone();
         let token = token.clone();
-        let url = url.clone();
+        let legacy_url = legacy_url.clone();
         let referer = referer.clone();
         let line_host = line_host.clone();
+        let cur = cur.clone();
+        let method = method.to_string();
+        let path = path.to_string();
+        let encoded = encoded.clone();
         async move {
             let started = Instant::now();
             crate::playback_log::record("api.begin", json!({"request": request, "attempt": attempt, "operation": operation, "method": method, "line_host": line_host}));
@@ -547,7 +538,34 @@ async fn edge_request(
             let mut response_kind = "unknown";
             let mut gateway = "other";
             let result = async {
-                let mut next = network_policy::parse_target(&url)?;
+                if let Some(sc) = scope {
+                    let scoped = if sc == crate::edge_crypto::EdgeScope::Public {
+                        match crate::edge_crypto::try_public_json(&cur, &method, &path, &encoded, ctype).await {
+                            Ok(Some(res)) => Ok(res),
+                            Ok(None) => crate::edge_crypto::call_encrypted(&cur, sc, &method, &path, &encoded, ctype, None).await,
+                            Err(e) => Err(e),
+                        }
+                    } else {
+                        crate::edge_crypto::call_encrypted(&cur, sc, &method, &path, &encoded, ctype, token.as_deref()).await
+                    };
+                    match scoped {
+                        Ok(res) => {
+                            status_code = Some(res.status_code);
+                            headers_ms = Some(started.elapsed().as_millis() as u64);
+                            response_kind = res.response_kind;
+                            gateway = res.gateway;
+                            return Ok(res.value);
+                        }
+                        Err(e) if !e.starts_with("HTTP 404") => {
+                            return Err(e);
+                        }
+                        Err(_) => {
+                            // 目标站点未部署新版分域端点时回退旧信封
+                        }
+                    }
+                }
+
+                let mut next = network_policy::parse_target(&legacy_url)?;
                 for hop in 0..=5 {
                     let (target, client) = client_for(next.as_str()).await?;
                     target_host = target.host_str().unwrap_or("").to_string();
