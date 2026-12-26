@@ -1,0 +1,63 @@
+name: Test signed Android update
+on:
+  push:
+    branches: [fix/android-home-503]
+    paths: ['.github/workflows/test-signed-android.yml', 'ci/android_smoke.py', 'ci/boot_emulator.sh']
+permissions:
+  actions: read
+  contents: read
+jobs:
+  android-ui:
+    timeout-minutes: 21
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: 51993882931
+          name: android
+          path: previous
+      - name: Start a disposable Android 15 device
+        run: bash ci/boot_emulator.sh
+      - name: Check Android build identity and wait for its signed artifact
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          r="repos/$GITHUB_REPOSITORY/actions/runs/51997026178"
+          test "$(gh api "$r" --jq .head_sha)" = "311538fe21c827d0ef7579fcc8d421b06bb12509"
+          for i in $(seq 1 42); do
+            result="$(gh api "$r/jobs" --jq '.jobs[] | select(.id==160768172712) | .conclusion // "running"')"
+            if [[ "$result" == success ]]; then
+              gh api "$r/artifacts" --jq '.artifacts[] | select(.name=="android") | .digest' | grep '^sha256:'
+              exit 0
+            fi
+            [[ "$result" == running ]] || { echo "Android build $result"; exit 1; }
+            sleep 15
+          done
+          exit 1
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: 51997026178
+          name: android
+          path: candidate
+      - name: Verify the APKs, install over 1.2.1 and run two cold starts
+        run: |
+          set -euo pipefail
+          abi=x86_64
+          if adb shell getprop ro.product.cpu.abilist | grep -q arm64-v8a; then abi=arm64; fi
+          old="previous/HGhub_1.2.1_${abi}.apk"
+          new="candidate/HGhub_1.2.2_${abi}.apk"
+          signer="$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -1)"
+          for apk in "$old" "$new" "candidate/HGhub_1.2.2_arm64.apk"; do
+            "$signer" verify --print-certs "$apk" | grep -i -F 'Signer #1 certificate SHA-256 digest: e9eeb01c794457b71d683a1044f63b622c8416085e7350a3ba8a0aec25891c28'
+            sha256sum "$apk"
+          done
+          python3 ci/android_smoke.py --old "$old" "$new" --runs 2 --timeout 105 --require-playback
+      - name: Stop disposable emulator
+        if: always()
+        run: timeout 12 adb emu kill || true
