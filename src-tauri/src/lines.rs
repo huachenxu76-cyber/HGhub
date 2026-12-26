@@ -33,14 +33,26 @@ pub async fn mirrors() -> Result<Value, String> {
     let js_url = absolute(PUBLISH_PAGE, &js_rel);
     let js = get_text(&js_url).await?;
 
+    let high_speed = js_array(&js, "var highSpeedUrls");
     let domains = js_array(&js, "var urls");
     let subs = js_array(&js, "var subdomains");
-    if domains.is_empty() {
+    if domains.is_empty() && high_speed.is_empty() {
         return Err("地址发布页格式有变化：没找到镜像域名".to_string());
     }
 
     let mut items: Vec<Value> = Vec::new();
     let mut seen = std::collections::HashSet::new();
+    for raw in high_speed {
+        if let Some(origin) = crate::net::normalize_base(&raw) {
+            if let Ok(u) = url::Url::parse(&origin) {
+                if let Some(host) = u.host_str() {
+                    if seen.insert(host.to_string()) {
+                        items.push(json!({ "url": origin, "host": host }));
+                    }
+                }
+            }
+        }
+    }
     'outer: for domain in domains {
         let domain = domain.trim_end_matches('/').to_string();
         if domain.is_empty() {
@@ -87,22 +99,54 @@ pub async fn probe(urls: Vec<String>) -> Value {
 }
 
 async fn probe_one(url: String) -> Value {
-    let target = format!("{}/", url.trim_end_matches('/'));
     let started = Instant::now();
-    let res = crate::net::get(
-        &target,
-        PROBE_TIMEOUT,
-        Some("text/html,application/xhtml+xml"),
-        None,
-    )
+    let Some(origin) = crate::net::normalize_base(&url) else {
+        return json!({ "url": url, "ok": false, "ms": 0, "error": "线路地址无效" });
+    };
+    let probe_res = tokio::time::timeout(PROBE_TIMEOUT, async {
+        match crate::edge_crypto::try_public_json(
+            &origin,
+            "GET",
+            "/api/videos?page=1&size=1",
+            "",
+            "",
+        )
+        .await
+        {
+            Ok(Some(res)) => Ok(res),
+            Ok(None) => {
+                crate::edge_crypto::call_encrypted(
+                    &origin,
+                    crate::edge_crypto::EdgeScope::Public,
+                    "GET",
+                    "/api/videos?page=1&size=1",
+                    "",
+                    "",
+                    None,
+                )
+                .await
+            }
+            Err(e) => Err(e),
+        }
+    })
     .await;
     let ms = started.elapsed().as_millis() as u64;
-    match res {
-        Ok(r) => {
-            let status = r.status().as_u16();
-            json!({ "url": url, "ok": status < 400, "status": status, "ms": ms })
+    match probe_res {
+        Ok(Ok(res)) => {
+            let ok = res.value.get("status").and_then(Value::as_i64) == Some(1);
+            json!({ "url": url, "ok": ok, "status": res.status_code, "ms": ms })
         }
-        Err(e) => json!({ "url": url, "ok": false, "ms": ms, "error": e }),
+        Ok(Err(e)) => {
+            let status = e
+                .strip_prefix("HTTP ")
+                .and_then(|s| s.split_whitespace().next())
+                .and_then(|s| s.parse::<u16>().ok());
+            match status {
+                Some(code) => json!({ "url": url, "ok": false, "status": code, "ms": ms, "error": e }),
+                None => json!({ "url": url, "ok": false, "ms": ms, "error": e }),
+            }
+        }
+        Err(_) => json!({ "url": url, "ok": false, "ms": ms, "error": "请求超时" }),
     }
 }
 
