@@ -8,7 +8,13 @@ permissions:
   contents: read
 jobs:
   android-ui:
-    timeout-minutes: 21
+    strategy:
+      fail-fast: false
+      matrix:
+        api: [35, 34]
+    env:
+      API_LEVEL: ${{ matrix.api }}
+    timeout-minutes: 15
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -60,6 +66,14 @@ jobs:
             sha256sum "$apk"
           done
           python3 ci/android_smoke.py --old "$old" "$new" --runs 2 --timeout 220 --require-playback
+      - name: Classify emulator or process failures without recording app data
+        if: failure()
+        run: |
+          df -h / | tail -1
+          free -m
+          timeout 5 adb get-state || true
+          grep -E 'ERROR|FATAL|PANIC|[Oo]ut of memory|[Kk]illed' "$RUNNER_TEMP/emulator.log" | cut -c1-120 | tail -8 || true
+          timeout 8 adb shell dumpsys activity exit-info com.hghub.huangguo | grep -Eo 'reason=[0-9]+ [^)]*\)' | head -4 || true
       - name: Stop disposable emulator
         if: always()
         run: timeout 12 adb emu kill || true
