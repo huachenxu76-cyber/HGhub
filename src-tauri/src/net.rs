@@ -472,6 +472,22 @@ pub async fn edge(
     body: Option<Value>,
     token: Option<&str>,
 ) -> Result<Value, String> {
+    edge_request(origin, method, path, body, token, true).await
+}
+
+/// 首页故障恢复自行控制时间和候选线路，不在单个站点连试三次。
+pub(crate) async fn guest_get_once(origin: &str, path: &str) -> Result<Value, String> {
+    edge_request(origin, "GET", path, None, None, false).await
+}
+
+async fn edge_request(
+    origin: &str,
+    method: &str,
+    path: &str,
+    body: Option<Value>,
+    token: Option<&str>,
+    retry: bool,
+) -> Result<Value, String> {
     let cur = normalize_base(origin).ok_or("业务请求必须使用安全 HTTPS 线路")?;
     if network_policy::strict_security()
         && (token.is_some()
@@ -514,7 +530,7 @@ pub async fn edge(
     // 取播放地址的 POST 没有副作用，和 GET 一样允许重试
     let can_retry = (method.eq_ignore_ascii_case("GET") && body.is_none())
         || (method.eq_ignore_ascii_case("POST") && operation == "play");
-    let value = with_retry(can_retry, || {
+    let value = with_retry(retry && can_retry, || {
         attempt += 1;
         let attempt = attempt;
         let envelope = envelope.clone();

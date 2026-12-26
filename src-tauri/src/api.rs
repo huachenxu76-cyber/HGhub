@@ -3,18 +3,26 @@
 use crate::net::{base, edge};
 use crate::session::SessionStore;
 use serde_json::{json, Value};
+use std::time::Duration;
 use tauri::State;
 use tauri_plugin_opener::OpenerExt;
 
 pub struct Api {
     pub session: SessionStore,
+    // 仅串行化线路和登录态的提交，不在网络请求时持锁。
+    line_revision: std::sync::Mutex<u64>,
 }
 
 impl Api {
     pub fn new() -> Self {
         Self {
             session: SessionStore::new(),
+            line_revision: std::sync::Mutex::new(0),
         }
+    }
+
+    fn is_guest(&self) -> bool {
+        self.session.current.lock().is_ok_and(|s| s.token.is_empty())
     }
 
     async fn get(&self, path: &str) -> Result<Value, String> {
@@ -69,8 +77,10 @@ pub async fn line_state() -> Result<Value, String> {
 /// 手动切换线路：立即生效并落盘（下次启动沿用）。
 #[tauri::command]
 pub async fn line_set(state: State<'_, Api>, url: String) -> Result<String, String> {
+    let mut revision = state.line_revision.lock().map_err(|_| "线路配置不可用")?;
     let previous = base();
     let next = crate::net::set_base(&url)?;
+    *revision += 1;
     if previous != next {
         state.session.clear();
     }
@@ -332,9 +342,11 @@ pub async fn api_login(
         .ok_or_else(|| "登录返回缺少 token".to_string())?
         .to_string();
     let user = data.get("user").cloned().unwrap_or(Value::Null);
+    let mut revision = state.line_revision.lock().map_err(|_| "线路配置不可用")?;
     if base() != origin {
         return Err("登录期间线路已变化，请重新登录".into());
     }
+    *revision += 1;
     state.session.set(&origin, token, user.clone());
     Ok(json!({ "user": user }))
 }
@@ -369,9 +381,11 @@ pub async fn api_register(
         .ok_or_else(|| "注册返回缺少 token".to_string())?
         .to_string();
     let user = data.get("user").cloned().unwrap_or(Value::Null);
+    let mut revision = state.line_revision.lock().map_err(|_| "线路配置不可用")?;
     if base() != origin {
         return Err("注册期间线路已变化，请重新登录".into());
     }
+    *revision += 1;
     state.session.set(&origin, token, user.clone());
     Ok(json!({ "user": user }))
 }
@@ -410,9 +424,131 @@ pub async fn api_me(state: State<'_, Api>) -> Result<Value, String> {
 
 #[tauri::command]
 pub async fn api_feed(state: State<'_, Api>, page: u32, size: u32) -> Result<Value, String> {
-    state
-        .get(&format!("/api/videos?page={page}&size={size}"))
-        .await
+    load_feed(&state, page, size).await
+}
+
+fn usable_feed(data: &Value) -> bool {
+    data["items"].as_array().is_some_and(|items| {
+        !items.is_empty() && items.iter().all(|card| {
+            card["id"].as_i64().is_some_and(|id| id > 0)
+                && card["title"].as_str().is_some_and(|s| !s.trim().is_empty())
+        })
+    })
+}
+
+// 仅限首页。404/410 表示这个站点的首页网关已不可用，不影响单部剧目的错误处理。
+fn feed_unavailable(error: &str) -> bool {
+    if let Some(status) = error.strip_prefix("HTTP ") {
+        return matches!(
+            status.split_whitespace().next(),
+            Some("404" | "408" | "410" | "500" | "502" | "503" | "504")
+        );
+    }
+    matches!(error, "首页数据为空或格式不正确" | "首页请求超时" | "DNS 解析失败" | "DNS 解析超时")
+        || (error.starts_with("error sending request") && !error.contains("certificate"))
+}
+
+pub(crate) async fn feed_once(origin: &str, path: &str) -> Result<Value, String> {
+    let data = tokio::time::timeout(
+        Duration::from_secs(6),
+        crate::net::guest_get_once(origin, path),
+    )
+    .await
+    .map_err(|_| "首页请求超时")??;
+    if usable_feed(&data) {
+        Ok(data)
+    } else {
+        Err("首页数据为空或格式不正确".into())
+    }
+}
+
+fn mirror_candidates(catalog: &Value, current: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for entry in catalog["items"].as_array().into_iter().flatten() {
+        let Some(url) = entry["url"].as_str().and_then(crate::net::normalize_base) else {
+            continue;
+        };
+        if url != current && !crate::net::trusted_auth_origin(&url) && !out.contains(&url)
+            && url::Url::parse(&url).is_ok_and(|u| u.domain().is_some() && u.port().is_none())
+        {
+            out.push(url);
+            if out.len() == 2 { break; }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+fn trace_route(tag: &str, result: &Result<Value, String>) {
+    match result {
+        Ok(_) => println!("homepage {tag}: valid"),
+        Err(err) => {
+            let http = err.strip_prefix("HTTP ").and_then(|v| v.split_whitespace().next()).and_then(|s| s.parse::<u16>().ok());
+            println!("homepage {tag}: http={http:?} kind={}", crate::playback_log::error_kind(err));
+        }
+    }
+}
+
+async fn load_feed(state: &Api, page: u32, size: u32) -> Result<Value, String> {
+    let path = format!("/api/videos?page={page}&size={size}");
+    if page != 1 || size == 0 || !state.is_guest() || !crate::network_policy::strict_security() {
+        return state.get(&path).await;
+    }
+    let revision = *state.line_revision.lock().map_err(|_| "线路配置不可用")?;
+    let current = base();
+    let first_result = feed_once(&current, &path).await;
+    #[cfg(test)]
+    trace_route("current", &first_result);
+    let failure = match first_result {
+        Ok(value) => return Ok(value),
+        Err(e) if feed_unavailable(&e) => e,
+        Err(e) => return Err(e),
+    };
+    // 先试项目内置线路。内置线路都不可用时才查询原有的游客镜像清单。
+    let recovery = async {
+        let mut candidates: Vec<String> = crate::lines::FIXED.iter()
+            .map(|&(_, url)| url.to_owned()).filter(|url| *url != current).collect();
+        for round in 0..2 {
+            if round == 1 {
+                let catalog = tokio::time::timeout(
+                    Duration::from_secs(5), crate::lines::mirrors(),
+                ).await;
+                #[cfg(test)]
+                println!("published guest catalog: {}", match &catalog {
+                    Ok(Ok(_)) => "OK", Ok(Err(e)) if e.contains("格式") => "format changed",
+                    Ok(Err(_)) => "unavailable", Err(_) => "timeout",
+                });
+                let catalog = catalog.ok()?.ok()?;
+                candidates = mirror_candidates(&catalog, &current);
+            }
+            for candidate in &candidates {
+                if !state.is_guest() || base() != current || !crate::network_policy::strict_security() {
+                    return None;
+                }
+                let r = feed_once(candidate, &path).await;
+                #[cfg(test)]
+                trace_route(if round == 0 { "fixed" } else { "published" }, &r);
+                match r {
+                    Ok(value) => return Some((candidate.clone(), value)),
+                    Err(e) if feed_unavailable(&e) => continue,
+                    Err(_) => return None,
+                }
+            }
+        }
+        None
+    };
+    let Ok(Some((url, value))) = tokio::time::timeout(Duration::from_secs(20), recovery).await else {
+        return Err(failure);
+    };
+    let mut active = state.line_revision.lock().map_err(|_| "线路配置不可用")?;
+    if *active != revision || base() != current || !state.is_guest()
+        || !crate::network_policy::strict_security()
+    {
+        return Err("线路或账号已变化，请重试".into());
+    }
+    crate::net::set_base(&url)?;
+    *active += 1;
+    Ok(value)
 }
 
 #[tauri::command]
@@ -628,6 +764,73 @@ pub async fn api_post_comments(
 mod tests {
     use super::{has_play_url, is_newer, normalize_play_info};
     use serde_json::{json, Value};
+
+    #[test]
+    fn feed_handles_retired_homepage_gateways() {
+        assert!(super::feed_unavailable("HTTP 404 Not Found: test"));
+        assert!(super::feed_unavailable("HTTP 410 Gone: test"));
+        assert!(!super::feed_unavailable("剧目不存在 (404)"));
+        assert!(!super::feed_unavailable("HTTP 4040"));
+    }
+
+    #[test]
+    fn feed_only_fails_over_on_availability_errors() {
+        for transient in ["HTTP 503 Service Unavailable: test", "HTTP 502 Bad Gateway", "首页请求超时", "DNS 解析失败"] {
+            assert!(super::feed_unavailable(transient));
+        }
+        for blocked in ["401", "HTTP 403 Forbidden", "HTTP 429 Too Many Requests", "HTTP 451", "禁止访问普通内网", "禁止 HTTPS 降级重定向", "error sending request: certificate expired"] {
+            assert!(!super::feed_unavailable(blocked));
+        }
+    }
+
+    #[test]
+    fn feed_requires_actual_cards_and_limits_guest_routes() {
+        for bad in [Value::Null, json!({}), json!({"items":[]}), json!({"items":[{"id":0,"title":"X"}]}), json!({"items":[{"id":1,"title":" "}]})] {
+            assert!(!super::usable_feed(&bad));
+        }
+        assert!(super::usable_feed(&json!({"items":[{"id":1,"title":"A"}]})));
+        let catalog = json!({"items":[
+            {"url":"https://current.example"}, {"url":"http://insecure.example"},
+            {"url":"https://127.0.0.1"}, {"url":"https://user@one.example"},
+            {"url":"https://one.example/path"}, {"url":"https://one.example:8080"},
+            {"url":"https://one.example/"}, {"url":"https://one.example"},
+            {"url":"https://two.example"}, {"url":"https://three.example"}
+        ]});
+        assert_eq!(
+            super::mirror_candidates(&catalog, "https://current.example"),
+            vec!["https://one.example", "https://two.example"]
+        );
+        let api = super::Api::new();
+        assert!(api.is_guest());
+        api.session.set("https://current.example", "test-only".into(), Value::Null);
+        assert!(!api.is_guest());
+    }
+
+    #[tokio::test]
+    #[ignore = "requires an available upstream guest feed, no saved session"]
+    async fn guest_feed_live() {
+        let api = super::Api::new();
+        let before = super::base();
+        let feed = super::load_feed(&api, 1, 10).await.unwrap_or_else(|error| {
+            let http = error.strip_prefix("HTTP ")
+                .and_then(|e| e.split_whitespace().next())
+                .and_then(|s| s.parse::<u16>().ok());
+            panic!("guest feed failed: http={http:?}, category={}", crate::playback_log::error_kind(&error));
+        });
+        assert!(super::usable_feed(&feed));
+        let first = &feed["items"][0];
+        let id = first["id"].as_i64().unwrap();
+        let path = format!("/api/videos/{id}");
+        let detail = tokio::time::timeout(std::time::Duration::from_secs(16), api.get(&path))
+            .await.expect("guest detail timed out")
+            .unwrap_or_else(|_| panic!("guest detail failed"));
+        assert!(detail["id"].as_i64() == Some(id));
+        assert!(detail["title"].as_str().is_some_and(|title| !title.trim().is_empty()));
+        assert!(detail["episodes"].as_array().is_some_and(|episodes| !episodes.is_empty()));
+        assert!(api.is_guest());
+        println!("guest feed OK: items={}, changed={}, matching detail and episodes OK",
+            feed["items"].as_array().unwrap().len(), before != super::base());
+    }
 
     #[test]
     fn new_playback_streams_fill_legacy_url_fields() {
