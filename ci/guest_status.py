@@ -34,9 +34,15 @@ def report(origin, api):
                    "not supported","timeout","expired","no healthy","sign","unreachable","offline","suspended"]
         print("feed" if api else "landing", r.status, "content", r.headers.get_content_type(), "chars",len(text),
               "retry_after",bool(r.headers.get("Retry-After")), "markers", [s for s in signals if s in text])
+        if not api and r.status == 200:
+            print("landing page structure", {key: text.count(key) for key in ["<video", "<img", "application/ld+json", "application/json", "data-id=", "data-video-id", "/api/videos", "href=\"/video", "href=\"/detail", '"episodes":', '"items":', '"title":', "浏览器", "已停止", "恢复时间", "维护中", "请稍后", "敬请期待", "维护公告", "停服", "停止服务", "服务调整", "升级中", "暂不开放", "开放平台", "开发文档"] if key in text})
         try:
             obj = json.loads(text)
             if isinstance(obj,dict):
+                msg = obj.get("msg")
+                if r.status == 503 and isinstance(msg, str):
+                    brief = re.sub(r"[^a-z\u3400-\u9fff ，。！]+", " ", msg[:90])
+                    print("feed service message", re.sub(r"[a-z]{17,}", "[redacted]", brief))
                 print("known keys", [k for k in ["status","code","message","msg","error","data","reason","detail"] if k in obj],
                       "feed status", obj["status"] if type(obj.get("status")) is int else "-", "code",
                       obj["code"] if type(obj.get("code")) is int else "-")
