@@ -32,6 +32,8 @@ def compare():
         if not num or not num.isdigit():
             report(key,'no published category ID')
             continue
+        # Historical web client: page=1 and category only, using server defaults.
+        get(f'/api/videos?cate_id={num}&page=1',f'ID {num} {key} default page')
         for n in (1,12):
             rows = get(f'/api/videos?cate_id={num}&page=1&size={n}',f'ID {num} {key} size {n}')
             if n==12:
