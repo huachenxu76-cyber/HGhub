@@ -1,0 +1,16 @@
+name: Verify public channel migration
+on:
+  push:
+    branches: [fix/android-category-410]
+    paths: ['.github/workflows/check-channel-migration.yml','ci/check_channel_migration.py']
+permissions:
+  contents: read
+jobs:
+  catalog:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: python3 ci/check_channel_migration.py
