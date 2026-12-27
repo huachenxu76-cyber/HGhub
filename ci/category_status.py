@@ -28,9 +28,21 @@ for i,entry in enumerate((directory or [])[:24]):
     if type(entry)!=dict:continue
     if i==0: print("report directory fields",list(entry.keys())[:25])
     print("report entry",i,{k:str(v)[:30] for k,v in entry.items() if k in ('id','name','title','route','slug','key','status','enabled','count','video_count','visible') and re.fullmatch(r'[a-zA-Z0-9_\-\u4e00-\u9fff ]{1,30}',str(v))})
-channels=re.findall(r'cate: "([a-z-]+)"',Path("src/pages/Category.tsx").read_text())
-for ch in channels:
-    for size in ([8,20] if ch in ("ai-huanlian","ai-mogai") else [8]):
-        data=fetch(f"/api/videos/category/{ch}?page=1&size={size}",ch+" "+str(size))
-        if type(data)==dict:
-            print("report number of cards", len(data.get("items") or []))
+menu=fetch("/api/site/menus","navigation")
+def check_menu(d):
+    if isinstance(d, list):
+        for item in d: check_menu(item)
+    if isinstance(d, dict):
+        label=next((v for k,v in d.items() if k in ('name','title','label','text') and isinstance(v,str)), "")
+        if label:
+            text=" ".join(str(v) for v in d.values() if isinstance(v,str))
+            match=re.findall(r"ai-[a-z-]{2,30}",text)
+            tag=next((k for k in ("换脸","魔改","漫剧","短剧","吃瓜","排行","分类","视频","首页") if k in label),"other")
+            print("report menu item",tag,match[:2])
+        for child in d.values():
+            if isinstance(child,(dict,list)):check_menu(child)
+check_menu(menu)
+for ch in ("ai-duanju","ai-manju"):
+    v=fetch(f"/api/videos/category/{ch}?page=1&size=20",ch+" full")
+    items=(v or {}).get("items",[])
+    print("report full page",ch,"items",len(items),"with id, title and cover",sum(1 for card in items if card.get("id") and card.get("title") and card.get("cover")))
