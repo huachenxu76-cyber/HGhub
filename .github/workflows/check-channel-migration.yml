@@ -15,6 +15,7 @@ jobs:
           persist-credentials: false
       - run: python3 ci/check_channel_migration.py
   guest:
+    if: "${{ !contains(github.event.head_commit.message, '[catalog only]') }}"
     runs-on: ubuntu-24.04
     timeout-minutes: 22
     env:

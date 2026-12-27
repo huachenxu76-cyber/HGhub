@@ -4,11 +4,12 @@ No accounts, media, user data, titles, addresses or raw response text in the rep
 import json
 import re
 import time
+import unicodedata
 import urllib.error
 import urllib.request
 from html.parser import HTMLParser
 from pathlib import Path
-from urllib.parse import urljoin, urlsplit, unquote
+from urllib.parse import urljoin, urlsplit, unquote, quote
 
 src = Path('src-tauri/src')
 net = (src/'net.rs').read_text()
@@ -136,6 +137,28 @@ def walk(v):
         for sub in v:
             yield from walk(sub)
 
+def tag_summary(data, items, label):
+    if not isinstance(items,list):
+        return
+    id_fields = ('category_id', 'cat_id', 'channel_id')
+    route_fields = ('route','cat_code','channel','category_name','category_route','category_code','category','category_index')
+    def groups(item):
+        codes = [str(item.get(k,'')) for k in id_fields + route_fields]
+        if isinstance(item.get('category'),dict):
+            codes.extend(str(item['category'].get(k,'')) for k in ('name','id','route','index'))
+        elif isinstance(item.get('category'),int):
+            codes.append(str(item['category']))
+        return [code for code,keys in zip(controls+targets,
+                [('24','短剧'),('25','漫剧'),('26','AI换脸'),('27','AI魔改')])
+                if set(codes).intersection(keys+(code,))]
+    classified = [groups(item) for item in items if isinstance(item,dict)]
+    fields = [k for k in id_fields + route_fields if items and isinstance(items[0],dict) and k in items[0]]
+    pagination = data.get('pagination') if isinstance(data,dict) else {}
+    total = pagination.get('total') if isinstance(pagination,dict) else None
+    report('sample',label,'total',total if type(total)==int else None,'fields',fields,
+           'categories',{k:sum(k in codes for codes in classified) for k in known},
+           'unclassified',sum(not codes for codes in classified))
+
 def api(path, label):
     payload = dict(method='GET', path=path, body='', content_type='')
     status, loc, raw = visit(public, json.dumps(payload).encode())
@@ -157,11 +180,17 @@ def api(path, label):
                 if not isinstance(val,str) or not matches(val) or val in seen:
                     continue
                 seen.add(val)
-                exact = val.strip().lower().replace(' ','') in ('ai换脸','ai魔改','换脸','魔改',*targets)
+                normal = re.sub(r'[^a-z0-9一-龥]', '', unicodedata.normalize('NFKC', val).lower())
+                exact = normal in ('ai换脸','ai魔改','换脸','魔改','aihuanlian','aimogai')
                 hit = [w for w in ('换脸','魔改','恶搞','魔剪','二创','改编','换面','换颜') if w in val]
                 size = {k:n for k,n in r.items() if k in ('count','video_count','post_count','total','num') and type(n)==int}
                 report('matched label',matches(val),'word',hit,'exact',exact,'chars',len(val),'counts',size)
+                generic = [w for w in ('AI','动漫','漫画','电影','影视','歌曲','视频','游戏','剧情','经典','搞笑','动画','短剧','漫剧','综艺','电视剧','二次元','图片','小说','角色','名场面') if w.lower() in normal]
+                report('related-tag',len(seen),'generic descriptors',generic)
+                if k in ('name','tag','tag_name','title') and len(seen)<=4 and re.fullmatch(r'[\w\u4e00-\u9fff -]{1,30}',val):
+                    api('/api/videos/tag/'+quote(val,safe='')+'?page=1&size=20', 'related-tag-'+str(len(seen)))
     if path.startswith('/api/videos/'):
+        tag_summary(data,items,label)
         return
     codes = [r.get('cat_code', r.get('route')) for r in rows]
     fields = ('route','name','label','title','index','slug','url','href','path','category','cat_code','code','tag','text')
