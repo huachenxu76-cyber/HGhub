@@ -415,6 +415,38 @@ pub async fn api_feed(state: State<'_, Api>, page: u32, size: u32) -> Result<Val
         .await
 }
 
+// The historical directory retains retired routes. The active menu drives the UI.
+// Use only locally supported codes, never a URL supplied by the menu.
+fn video_path(code: &str, page: u32, size: u32) -> Option<String> {
+    let path = match code {
+        "long" => "/api/videos/long".to_owned(),
+        "ai-duanju" | "ai-manju" | "ai-huanlian" | "ai-mogai" => format!("/api/videos/category/{code}"),
+        _ => return None,
+    };
+    Some(format!("{path}?page={page}&size={size}"))
+}
+
+fn menu_codes(value: &Value) -> Result<Vec<String>, String> {
+    let rows = value["category"].as_array().ok_or("频道目录暂不可用")?;
+    let mut active: Vec<String> = Vec::new();
+    for row in rows {
+        let Some(code) = row["cat_code"].as_str() else { continue };
+        if video_path(code, 1, 8).is_some() && !active.iter().any(|c| c == code) {
+            active.push(code.to_owned());
+        }
+    }
+    Ok(active)
+}
+
+#[tauri::command]
+pub async fn api_video_channels(state: State<'_, Api>) -> Result<Vec<String>, String> {
+    let menu = tokio::time::timeout(
+        std::time::Duration::from_secs(7),
+        state.get("/api/site/menus"),
+    ).await.map_err(|_| "频道目录读取超时")??;
+    menu_codes(&menu)
+}
+
 #[tauri::command]
 pub async fn api_category(
     state: State<'_, Api>,
@@ -422,11 +454,8 @@ pub async fn api_category(
     page: u32,
     size: u32,
 ) -> Result<Value, String> {
-    state
-        .get(&format!(
-            "/api/videos/category/{cate}?page={page}&size={size}"
-        ))
-        .await
+    let path = video_path(&cate, page, size).ok_or("不支持的频道")?;
+    state.get(&path).await
 }
 
 #[tauri::command]
@@ -628,6 +657,54 @@ pub async fn api_post_comments(
 mod tests {
     use super::{has_play_url, is_newer, normalize_play_info};
     use serde_json::{json, Value};
+
+    #[test]
+    fn active_video_menu_uses_codes_only() {
+        let value = json!({"category":[
+            {"cat_code":"ai-duanju","url":"https://example.invalid"},
+            {"cat_code":"long"}, {"cat_code":"long"}, {"cat_code":"community"},
+            {"cat_code":"/unknown"}, {"cat_code":"ai-manju"}
+        ]});
+        assert_eq!(super::menu_codes(&value).unwrap(), ["ai-duanju", "long", "ai-manju"]);
+        assert_eq!(super::video_path("long", 2, 20).unwrap(), "/api/videos/long?page=2&size=20");
+        assert!(super::menu_codes(&Value::Null).is_err());
+        assert!(super::video_path("ai-manju/../user", 1, 8).is_none());
+        assert!(super::menu_codes(&json!({"category":[]})).unwrap().is_empty());
+        for code in ["ai-huanlian", "ai-mogai"] {
+            assert_eq!(super::menu_codes(&json!({"category":[{"cat_code":code}]})).unwrap(), [code]);
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "Run manually against the current public menu"]
+    async fn live_active_categories() {
+        let api = super::Api::new();
+        let menu = api.get("/api/site/menus").await.unwrap_or_else(|_| panic!("menu failed"));
+        let codes = super::menu_codes(&menu).unwrap();
+        assert!(!codes.is_empty());
+        for code in &codes {
+            let mut first_id = 0;
+            for (page, size) in [(1, 8), (1, 20)] {
+                let path = super::video_path(code, page, size).unwrap();
+                let data = api.get(&path).await.unwrap_or_else(|_| panic!("active page failed for {code}"));
+                let items = data["items"].as_array().expect("cards");
+                assert!(!items.is_empty());
+                for item in items {
+                    assert!(item["id"].as_i64().is_some_and(|id| id > 0));
+                    for field in ["title", "cover"] {
+                        assert!(item[field].as_str().is_some_and(|v| !v.trim().is_empty()));
+                    }
+                }
+                println!("report channel {code} size {size} valid cards {}", items.len());
+                first_id = items[0]["id"].as_i64().unwrap();
+            }
+            let detail = api.get(&format!("/api/videos/{first_id}")).await
+                .unwrap_or_else(|_| panic!("detail failed for {code}"));
+            assert!(detail["id"].as_i64() == Some(first_id));
+            assert!(detail["episodes"].as_array().is_some_and(|e| !e.is_empty()));
+            println!("report channel {code} detail and episodes OK");
+        }
+    }
 
     #[test]
     fn new_playback_streams_fill_legacy_url_fields() {

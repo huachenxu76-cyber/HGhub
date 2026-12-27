@@ -152,6 +152,7 @@ pub fn run() {
             api::api_logout,
             api::api_me,
             api::api_feed,
+            api::api_video_channels,
             api::api_category,
             api::api_rank,
             api::api_search,
