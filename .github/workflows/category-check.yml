@@ -1,0 +1,16 @@
+name: Check public channel directory
+on:
+  push:
+    branches: [fix/android-category-410]
+    paths: ['.github/workflows/category-check.yml', 'ci/category_status.py']
+permissions:
+  contents: read
+jobs:
+  directory:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 4
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: python3 ci/category_status.py
