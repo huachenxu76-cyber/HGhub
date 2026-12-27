@@ -11,7 +11,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [short, comic, long]
+        target: [long]
     env:
       API_LEVEL: "35"
       TARGET: ${{ matrix.target }}

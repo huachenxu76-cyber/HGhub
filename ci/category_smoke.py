@@ -122,6 +122,10 @@ def read_ui():
 
 def inspect(labels):
     names = {name for name,_,_ in labels}
+    if any("首页加载失败" in name for name in names):
+        parts = " ".join(names).lower()
+        reasons = ("dns","resolve","proxy","无法解析","证书","certificate","网络","connection","denied","超时","timeout","timedout","error","eof","error sending","格式","unauthorized","401","403","410","503","权限","连接","内网","重定向","无效")
+        print("Home diagnostic codes", [k for k in reasons if k in parts], flush=True)
     for name in names:
         status = re.search(r"HTTP([45]\d{2})(?!\d)",name)
         if status:
@@ -416,6 +420,8 @@ def main():
     p.add_argument("--skip-control",action="store_true",help="Install the old app but skip launching it")
     args=p.parse_args()
     try:
+        links=shell("dumpsys","connectivity",optional=True)
+        print("Network connected", "VALIDATED" in links, flush=True)
         install(args.old)
         if not args.skip_control:
             try:
