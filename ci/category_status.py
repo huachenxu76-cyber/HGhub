@@ -22,12 +22,13 @@ def fetch(path,label):
         print("report",label,r.status,"message",msg,"type",type(data).__name__,"shape",list(data.keys())[:10] if type(data)==dict else "-")
         return data
 menu=fetch("/api/site/menus","navigation")
-assert isinstance(menu,dict)
-for key in ("category","top"):
-    group=menu.get(key,[])
-    print("report group",key,type(group).__name__,len(group))
-    if isinstance(group,list):
-        for idx,item in enumerate(group[:10]):
-            if not isinstance(item,dict):continue
-            print("report fields",key,idx,list(item.keys())[:18])
-            print("report menu",key,idx,{k:v for k,v in item.items() if isinstance(v,(str,int)) and re.fullmatch(r"[A-Za-z0-9_\-\u4e00-\u9fff /]{1,34}",str(v)) and not str(v).startswith("//")})
+assert isinstance(menu,dict) and isinstance(menu.get("category"),list)
+codes=[d["cat_code"] for d in menu["category"] if isinstance(d,dict) and "cat_code" in d]
+for key in ("ai-duanju","ai-manju","ai-huanlian","ai-mogai","long","community"):
+    print("report menu", key, key in codes)
+if "long" in codes:
+    for size in (8,20):
+        data=fetch(f"/api/videos/long?page=1&size={size}","long")
+        items=(data or {}).get("items",[])
+        print("report long",size,"cards",len(items),"fields",list(items[0].keys())[:26] if items else [])
+        print("report long counts", {k:sum(bool(v.get(k)) for v in items) for k in ["id","title","cover","episode_count","total_episodes","is_finished"]})
