@@ -2,7 +2,7 @@ name: Test current video channels
 on:
   push:
     branches: [fix/android-category-410]
-    paths: ['.github/workflows/category-check.yml', 'src-tauri/src/**']
+    paths: ['.github/workflows/category-check.yml', 'src-tauri/src/**', 'tests/api-loading.tsx', 'scripts/test-api-loading.mjs']
 permissions:
   contents: read
 jobs:
@@ -33,3 +33,20 @@ jobs:
       - name: Check live channel previews, full lists and matching details
         working-directory: src-tauri
         run: cargo test --quiet --locked --lib --no-default-features api::tests::live_active_categories -- --ignored --nocapture
+  frontend:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm build
+      - name: Browser failure and retry UI regression
+        run: BROWSER_EXECUTABLE="$(command -v google-chrome)" pnpm test:api-loading

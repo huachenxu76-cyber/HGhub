@@ -1,7 +1,7 @@
 import React, { useState } from "react";
 import { createRoot } from "react-dom/client";
 import Home from "../src/pages/Home";
-import Category from "../src/pages/Category";
+import Category, { ChannelPage } from "../src/pages/Category";
 import { AppProvider } from "../src/store";
 import "../src/index.css";
 
@@ -49,10 +49,12 @@ function Fixture() {
   const [active, setActive] = useState(false);
   fixture.setActive = setActive;
   fixture.ready = true;
-  const home = new URLSearchParams(location.search).get("page") === "home";
+  const mode = new URLSearchParams(location.search).get("page");
+  const [channelOpen, setChannelOpen] = useState(mode === "full");
   return <AppProvider>
     <div style={{ position: "relative", width: 900, height: 1000 }}>
-      {home ? <Home active bottomInset={0} /> : <Category wide active={active} />}
+      {mode === "home" ? <Home active bottomInset={0} /> : <Category wide active={active} />}
+      {channelOpen && <ChannelPage cate="ai-mogai" name="AI魔改" wide onBack={() => setChannelOpen(false)} />}
     </div>
   </AppProvider>;
 }
