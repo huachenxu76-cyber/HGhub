@@ -191,6 +191,17 @@ def api(path, label):
                     api('/api/videos/tag/'+quote(val,safe='')+'?page=1&size=20', 'related-tag-'+str(len(seen)))
     if path.startswith('/api/videos/'):
         tag_summary(data,items,label)
+        if label in ('ai-duanju size=8','ai-manju size=8') and isinstance(items,list):
+            choices = {}
+            for item in items:
+                tags = item.get('tags') if isinstance(item,dict) else []
+                for v in (tags if isinstance(tags,list) else []):
+                    if isinstance(v,str) and re.fullmatch(r'[\w\u4e00-\u9fff -]{1,30}',v) and not matches(v):
+                        choices[v] = choices.get(v,0) + 1
+            report('control tags from',label,'available',len(choices))
+            if choices:
+                name = max(choices,key=choices.get)
+                api('/api/videos/tag/'+quote(name,safe='')+'?page=1&size=20', 'control-tag-'+label.split()[0])
         return
     codes = [r.get('cat_code', r.get('route')) for r in rows]
     fields = ('route','name','label','title','index','slug','url','href','path','category','cat_code','code','tag','text')
