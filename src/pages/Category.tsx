@@ -1,17 +1,21 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { api, fmt } from "../api";
+import { api, ChannelGoneError, fmt } from "../api";
 import type { Post, VideoCard } from "../types";
 import { useStore } from "../store";
 import { Masonry, RowCard } from "../components/cards";
 import { Empty, Img } from "../components/ui";
-import { IBack, IChevR, IGrid, ITrophy } from "../icons";
+import { IBack, IChevR, IGrid, IRefresh, ITrophy } from "../icons";
 
 export const CHANNELS = [
   { cate: "ai-duanju", name: "AI成人短剧", desc: "高能反转 · 一口气看完" },
   { cate: "ai-manju", name: "AI成人漫剧", desc: "国创漫剧 · 每周更新" },
   { cate: "ai-huanlian", name: "AI换脸", desc: "换脸演绎 · 全新剧情" },
   { cate: "ai-mogai", name: "AI魔改", desc: "魔改名场面 · 脑洞大开" },
+  { cate: "long", name: "长视频", desc: "长视频专区" },
 ] as const;
+
+const CHANNEL_GONE = "hghub:channel-gone";
+const FALLBACK = ["ai-duanju", "ai-manju"];
 
 /* ================= 分类总览 ================= */
 export default function Category({ wide, active }: { wide: boolean; active: boolean }) {
@@ -20,14 +24,29 @@ export default function Category({ wide, active }: { wide: boolean; active: bool
   const [posts, setPosts] = useState<Post[]>([]);
   const [loading, setLoading] = useState<Record<string, boolean>>({});
   const [errors, setErrors] = useState<Record<string, string>>({});
+  const [codes, setCodes] = useState<string[] | null>(null);
+  const [gone, setGone] = useState<string[]>([]);
+  const [menuError, setMenuError] = useState(false);
+  const [refreshing, setRefreshing] = useState(false);
+  const refreshingRef = useRef(false);
   const mounted = useRef(false);
   const started = useRef(false);
   const pending = useRef(new Set<string>());
 
+  const retire = useCallback((key: string) => {
+    setGone(prev => prev.includes(key) ? prev : [...prev, key]);
+    setRows(prev => ({ ...prev, [key]: [] }));
+  }, []);
+
   useEffect(() => {
     mounted.current = true;
-    return () => { mounted.current = false; };
-  }, []);
+    const onGone = (event: Event) => retire((event as CustomEvent<string>).detail);
+    window.addEventListener(CHANNEL_GONE, onGone);
+    return () => {
+      mounted.current = false;
+      window.removeEventListener(CHANNEL_GONE, onGone);
+    };
+  }, [retire]);
 
   const loadPreview = useCallback(async (key: string) => {
     if (pending.current.has(key)) return;
@@ -40,30 +59,67 @@ export default function Category({ wide, active }: { wide: boolean; active: bool
         if (mounted.current) setPosts(result?.items || []);
       } else {
         const result = await api.category(key, 1, 8);
-        if (mounted.current) setRows(m => ({ ...m, [key]: result?.items || [] }));
+        if (mounted.current) {
+          setRows(m => ({ ...m, [key]: result?.items || [] }));
+          setGone(prev => prev.filter(k => k !== key));
+        }
       }
     } catch (error) {
-      if (mounted.current) setErrors(m => ({ ...m, [key]: (error as Error).message || "加载失败" }));
+      if (!mounted.current) return;
+      if (error instanceof ChannelGoneError) retire(key);
+      else setErrors(m => ({ ...m, [key]: (error as Error).message || "加载失败" }));
     } finally {
       pending.current.delete(key);
       if (mounted.current) setLoading(m => ({ ...m, [key]: false }));
     }
-  }, []);
+  }, [retire]);
+
+  const refresh = useCallback(async () => {
+    if (refreshingRef.current || pending.current.size) return;
+    refreshingRef.current = true;
+    setRefreshing(true);
+    const postsTask = loadPreview("posts");
+    try {
+      let list: string[];
+      try {
+        list = await api.videoChannels();
+        if (!mounted.current) return;
+        setMenuError(false);
+      } catch {
+        if (!mounted.current) return;
+        // Keep the last good list if only the menu request has failed.
+        list = codes ?? FALLBACK;
+        setMenuError(true);
+      }
+      setCodes(list);
+      await Promise.all([postsTask, ...list.map(loadPreview)]);
+    } finally {
+      refreshingRef.current = false;
+      if (mounted.current) setRefreshing(false);
+    }
+  }, [codes, loadPreview]);
 
   useEffect(() => {
     // 首次打开分类才加载，避免启动时后台频道请求/封面与首页视频竞争网络。
     if (!active || started.current) return;
     started.current = true;
-    CHANNELS.forEach(c => { void loadPreview(c.cate); });
-    void loadPreview("posts");
-  }, [active, loadPreview]);
+    void refresh();
+  }, [active, refresh]);
+
+  const channels = CHANNELS.filter(c => codes?.includes(c.cate) && !gone.includes(c.cate));
+  const offline = CHANNELS.filter(c => gone.includes(c.cate) ||
+    (codes && !menuError && !codes.includes(c.cate) && c.cate !== "long"));
 
   return (
     <div className="absolute inset-0 bg-bg flex flex-col">
       <div className="shrink-0 px-4 pb-1" style={{ paddingTop: "calc(var(--sat, 0px) + 14px)" }}>
         <div className="flex items-end gap-2.5">
           <span className="text-[24px] font-bold text-on leading-none">分类</span>
-          <span className="text-[11px] text-mut pb-0.5">{CHANNELS.length + 1} 个频道 · 每周持续上新</span>
+          <span className="text-[11px] text-mut pb-0.5">{codes ? `${channels.length + 1} 个频道` : "同步频道中…"}</span>
+          <button type="button" aria-label="刷新频道" disabled={refreshing || Object.values(loading).some(Boolean)}
+            onClick={() => void refresh()} className="ml-auto flex items-center gap-1 text-xs text-primary py-1 pressable disabled:opacity-50">
+            <IRefresh size={14} />{refreshing ? "刷新中…" : "刷新频道"}
+          </button>
         </div>
       </div>
 
@@ -79,11 +135,12 @@ export default function Category({ wide, active }: { wide: boolean; active: bool
           <IChevR size={16} className="text-mut" />
         </button>
 
-        {CHANNELS.map((c, ci) => {
+        {menuError && <p role="status" className="mx-4 mb-3 text-xs text-mut">频道目录暂时无法更新，稍后可点“刷新频道”。</p>}
+        {channels.map((c, ci) => {
           const list = rows[c.cate] || [];
           return (
             <section key={c.cate} aria-label={c.name} className="mb-5 a-rise" style={{ animationDelay: `${Math.min(ci * 50, 300)}ms` }}>
-              <button onClick={() => push({ kind: "channel", cate: c.cate, name: c.name })}
+              <button disabled={!list.length && loading[c.cate] !== false} onClick={() => push({ kind: "channel", cate: c.cate, name: c.name })}
                 className="w-full flex items-center gap-2.5 px-4 mb-2.5 text-left pressable group">
                 <span className="w-[36px] h-[36px] rounded-(--r-sm) tonal flex items-center justify-center shrink-0 text-primary">
                   <IGrid size={19} strokeWidth={1.9} />
@@ -137,7 +194,10 @@ export default function Category({ wide, active }: { wide: boolean; active: bool
           </div>
         </section>
 
-        <div className="px-4 text-center text-[10.5px] text-dim pt-1">— 已展示全部频道 —</div>
+        {offline.length > 0 && <p role="status" className="px-4 pb-2 text-center text-[11.5px] text-mut">
+          {["当前已下线", offline.map(c => c.name).join("、")].join(" · ")}
+        </p>}
+        {codes && <div className="px-4 text-center text-[10.5px] text-dim pt-1">— 已展示全部频道 —</div>}
       </div>
       {wide && <div />}
     </div>
@@ -160,11 +220,12 @@ export function ChannelPage({ cate, name, onBack, wide }: { cate: string; name: 
   const [pages, setPages] = useState(1);
   const [loading, setLoading] = useState(false);
   const [err, setErr] = useState<string | null>(null);
+  const [retired, setRetired] = useState(false);
   const busy = useRef(false);
   const sentinel = useRef<HTMLDivElement>(null);
 
   const loadMore = async () => {
-    if (busy.current || page >= pages) return;
+    if (retired || busy.current || page >= pages) return;
     busy.current = true;
     setLoading(true);
     try {
@@ -178,6 +239,11 @@ export function ChannelPage({ cate, name, onBack, wide }: { cate: string; name: 
       setPages(res?.pagination?.pages || next);
       setErr(null);
     } catch (e) {
+      if (e instanceof ChannelGoneError) {
+        setRetired(true);
+        window.dispatchEvent(new CustomEvent(CHANNEL_GONE, { detail: cate }));
+        return;
+      }
       setErr((e as Error).message || "加载失败");
     } finally {
       busy.current = false;
@@ -188,12 +254,18 @@ export function ChannelPage({ cate, name, onBack, wide }: { cate: string; name: 
   useEffect(() => { loadMore(); /* eslint-disable-next-line */ }, []);
   useEffect(() => {
     const el = sentinel.current;
-    if (!el) return;
+    if (!el || retired || err) return;
     const io = new IntersectionObserver((es) => { if (es[0].isIntersecting) loadMore(); }, { rootMargin: "600px" });
     io.observe(el);
     return () => io.disconnect();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [page, pages]);
+  }, [page, pages, retired, err]);
+
+  if (retired) {
+    return <div className="absolute inset-0 flex items-center justify-center bg-bg">
+      <Empty icon={<IGrid size={26} />} title={name + "已下线"} sub="服务恢复后，可在分类页刷新频道。" action="返回分类" onAction={onBack} />
+    </div>;
+  }
 
   const sorted = [...items].sort((a, b) => {
     if (sort === "最热") return (b.hot || 0) - (a.hot || 0);
@@ -225,9 +297,10 @@ export function ChannelPage({ cate, name, onBack, wide }: { cate: string; name: 
           <Masonry videos={sorted} wide={wide} onOpen={(v) => push({ kind: "feed", videoIds: sorted.map((x) => x.id), index: sorted.findIndex((x) => x.id === v.id), title: name })} />
         ) : err ? (
           <Empty icon={<IGrid size={26} />} title="加载失败" sub={err} action="重试" onAction={loadMore} />
-        ) : (
-          <div className="flex justify-center py-10"><div className="w-8 h-8 spinner" /></div>
-        )}
+        ) : page >= pages ? (
+          <Empty icon={<IGrid size={26} />} title="暂无内容" action="返回分类" onAction={onBack} />
+        ) : null}
+        {!!sorted.length && err && !loading && <PreviewStatus name={name} loading={false} error={err} onRetry={loadMore} />}
         <div ref={sentinel} className="h-10" />
         {loading && <div className="flex justify-center py-3"><div className="w-6 h-6 spinner" /></div>}
         {!loading && page >= pages && sorted.length > 0 && (

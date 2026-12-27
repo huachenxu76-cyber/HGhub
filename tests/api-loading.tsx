@@ -11,12 +11,13 @@ const fixture = {
   history: [] as { cmd: string; args: Record<string, unknown> }[],
   debug: [] as string[],
   ready: false,
+  menu: ["ai-duanju","ai-manju","ai-huanlian","ai-mogai"] as string[] | null,
   setActive: (_active: boolean) => {},
-  complete(cmd: string, key: string, result: "404" | "503" | "empty" | "item") {
+  complete(cmd: string, key: string, result: "410" | "404" | "503" | "empty" | "item") {
     const index = pending.findIndex(r => r.cmd === cmd && (!key || r.args.cate === key));
     if (index < 0) throw new Error(`No pending request: ${cmd}/${key}`);
     const request = pending.splice(index, 1)[0];
-    if (result === "404" || result === "503") {
+    if (result === "410" || result === "404" || result === "503") {
       request.reject(`HTTP ${result} Gateway: <html><h1>nginx error</h1></html>`);
       return;
     }
@@ -35,6 +36,7 @@ const fixture = {
 Object.assign(window, {
   apiLoadingFixture: fixture,
   __TAURI_INTERNALS__: { invoke(cmd: string, args: Record<string, unknown> = {}) {
+    if (cmd === "api_video_channels") return fixture.menu ? Promise.resolve(fixture.menu) : Promise.reject("HTTP 503");
     if (cmd === "app_boot") return Promise.resolve({ user: null, logged_in: false, base: "https://fixture.invalid" });
     if (cmd === "debug_log") { fixture.debug.push(String(args.msg)); return Promise.resolve(); }
     if (!["api_feed", "api_category", "api_posts"].includes(cmd)) return Promise.reject(`Unexpected IPC: ${cmd}`);
