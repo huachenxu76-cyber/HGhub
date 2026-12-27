@@ -149,6 +149,18 @@ def api(path, label):
     count = len(items) if isinstance(items,list) else None
     reason = [v for v in retired if v in raw or v in str(value.get('msg','') if isinstance(value,dict) else '')]
     report(label, status, 'items', count, 'offline', reason, 'redirect', bool(loc))
+    if path == '/api/tags':
+        seen = set()
+        for r in rows:
+            for k in ('name','title','tag','slug','route','label','text','tag_name'):
+                val = r.get(k)
+                if not isinstance(val,str) or not matches(val) or val in seen:
+                    continue
+                seen.add(val)
+                exact = val.strip().lower().replace(' ','') in ('ai换脸','ai魔改','换脸','魔改',*targets)
+                hit = [w for w in ('换脸','魔改','恶搞','魔剪','二创','改编','换面','换颜') if w in val]
+                size = {k:n for k,n in r.items() if k in ('count','video_count','post_count','total','num') and type(n)==int}
+                report('matched label',matches(val),'word',hit,'exact',exact,'chars',len(val),'counts',size)
     if path.startswith('/api/videos/'):
         return
     codes = [r.get('cat_code', r.get('route')) for r in rows]
@@ -165,6 +177,8 @@ if __name__ == '__main__':
         webpage(name)
     for path in ('site/menus','site/categories/video','site/categories/post','site/sorts/video','site/pages','topics','tags'):
         api('/api/'+path, path)
+    api('/api/topics?page=2', 'topics-page2')
+    api('/api/search/tags/hot', 'hot-tags')
     for key in controls + targets:
         for size in ((8,20) if key in targets else (8,)):
             api(f'/api/videos/category/{key}?page=1&size={size}', key+' size='+str(size))
