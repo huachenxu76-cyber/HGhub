@@ -5,7 +5,8 @@ src=Path("src-tauri/src")
 net=(src/"net.rs").read_text()
 origin=re.search(r'pub const DEFAULT_BASE: &str = "([^"]+)"',net)[1]
 ua=re.search(r'pub const UA: &str =\s*"([^"]+)"',net)[1]
-endpoint=re.search(r'Self::Public => "([^"]+)"',(src/"edge_crypto.rs").read_text())[1]
+endpoint=re.search(r'Self::Public => "(/[^"]+)"',(src/"edge_crypto.rs").read_text())[1]
+assert endpoint.startswith("/api/") and origin.startswith("https://")
 class Strict(urllib.request.HTTPRedirectHandler):
     def redirect_request(self,*a):return None
 def fetch(path,label):
