@@ -50,9 +50,9 @@ try {
   await page.waitForFunction(() => window.apiLoadingFixture.history.length === 5);
   await complete("api_category", "ai-duanju", "item");
   await visible(page.getByText("已加载ai-duanju", { exact: true }));
-  await visible(page.getByRole("region", { name: "AI魔改", exact: true }).getByText("加载中…", { exact: true }));
-  await complete("api_category", "ai-huanlian", "empty");
-  await visible(page.getByRole("region", { name: "AI换脸", exact: true }).getByText("暂无内容", { exact: true }));
+  await visible(page.getByRole("region", { name: "近期热播", exact: true }).getByText("加载中…", { exact: true }));
+  await complete("api_category", "sort:new", "empty");
+  await visible(page.getByRole("region", { name: "最新上线", exact: true }).getByText("暂无内容", { exact: true }));
   await complete("api_posts", "", "item");
   await visible(page.getByText("已加载api_posts", { exact: true }));
   await complete("api_category", "ai-manju", "503");
@@ -61,8 +61,8 @@ try {
   await complete("api_category", "ai-manju", "item");
   await visible(page.getByText("已加载ai-manju", { exact: true }));
   assert.equal((await calls()).filter(r => r.args.cate === "ai-duanju").length, 1, "Retry must only reload the failed channel");
-  await complete("api_category", "ai-mogai", "404");
-  await visible(page.getByRole("button", { name: "重试AI魔改", exact: true }));
+  await complete("api_category", "hot-window", "404");
+  await visible(page.getByRole("button", { name: "重试近期热播", exact: true }));
   await page.evaluate(() => window.apiLoadingFixture.setActive(false));
   await page.evaluate(() => window.apiLoadingFixture.setActive(true));
   await page.evaluate(() => new Promise(resolve => requestAnimationFrame(resolve)));

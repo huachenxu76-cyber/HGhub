@@ -415,6 +415,20 @@ pub async fn api_feed(state: State<'_, Api>, page: u32, size: u32) -> Result<Val
         .await
 }
 
+fn category_path(cate: &str, page: u32, size: u32) -> String {
+    match cate {
+        "long" => format!("/api/videos/long?page={page}&size={size}"),
+        "hot-window" => format!("/api/videos?page={page}&size={size}&sort=hot_window"),
+        _ => {
+            if let Some(sort_route) = cate.strip_prefix("sort:") {
+                format!("/api/videos/sort/{sort_route}?page={page}&size={size}")
+            } else {
+                format!("/api/videos/category/{cate}?page={page}&size={size}")
+            }
+        }
+    }
+}
+
 #[tauri::command]
 pub async fn api_category(
     state: State<'_, Api>,
@@ -422,11 +436,7 @@ pub async fn api_category(
     page: u32,
     size: u32,
 ) -> Result<Value, String> {
-    state
-        .get(&format!(
-            "/api/videos/category/{cate}?page={page}&size={size}"
-        ))
-        .await
+    state.get(&category_path(&cate, page, size)).await
 }
 
 #[tauri::command]
@@ -458,9 +468,58 @@ pub async fn api_posts(state: State<'_, Api>, page: u32, size: u32) -> Result<Va
         .await
 }
 
+fn fill_post_playback_url(post: &mut Value, playback: &Value) {
+    let Some(obj) = post.as_object_mut() else {
+        return;
+    };
+    if obj
+        .get("video_url")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.is_empty())
+    {
+        return;
+    }
+    let url = playback
+        .get("videos")
+        .and_then(Value::as_array)
+        .and_then(|arr| {
+            arr.iter()
+                .find_map(|item| item.get("url").and_then(Value::as_str).filter(|s| !s.is_empty()))
+        })
+        .or_else(|| {
+            playback
+                .get("streams")
+                .and_then(|s| s.get("main"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+        })
+        .or_else(|| {
+            playback
+                .get("video_url")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+        });
+    if let Some(url) = url {
+        obj.insert("video_url".into(), json!(url));
+    }
+}
+
 #[tauri::command]
 pub async fn api_post(state: State<'_, Api>, id: i64) -> Result<Value, String> {
-    state.get(&format!("/api/posts/{id}")).await
+    let mut post = state.get(&format!("/api/posts/{id}")).await?;
+    if post
+        .get("video_url")
+        .and_then(Value::as_str)
+        .is_none_or(str::is_empty)
+    {
+        if let Ok(playback) = state
+            .post(&format!("/api/posts/{id}/playback"), Some(json!({})))
+            .await
+        {
+            fill_post_playback_url(&mut post, &playback);
+        }
+    }
+    Ok(post)
 }
 
 /* ───────────────────────── 详情 / 播放 ───────────────────────── */
@@ -626,8 +685,40 @@ pub async fn api_post_comments(
 }
 #[cfg(test)]
 mod tests {
-    use super::{has_play_url, is_newer, normalize_play_info};
+    use super::{category_path, fill_post_playback_url, has_play_url, is_newer, normalize_play_info};
     use serde_json::{json, Value};
+
+    #[test]
+    fn category_routes_map_special_channels_and_slugs() {
+        assert_eq!(
+            category_path("ai-duanju", 1, 8),
+            "/api/videos/category/ai-duanju?page=1&size=8"
+        );
+        assert_eq!(
+            category_path("sort:new", 2, 20),
+            "/api/videos/sort/new?page=2&size=20"
+        );
+        assert_eq!(
+            category_path("hot-window", 1, 8),
+            "/api/videos?page=1&size=8&sort=hot_window"
+        );
+        assert_eq!(
+            category_path("long", 1, 10),
+            "/api/videos/long?page=1&size=10"
+        );
+    }
+
+    #[test]
+    fn post_playback_backfills_missing_video_url() {
+        let mut post = json!({"id": 65, "title": "demo"});
+        let playback = json!({"videos": [{"index": 0, "url": "https://cdn.example/p.m3u8"}]});
+        fill_post_playback_url(&mut post, &playback);
+        assert_eq!(post["video_url"], "https://cdn.example/p.m3u8");
+
+        let mut keep = json!({"id": 66, "video_url": "https://old.example/a.m3u8"});
+        fill_post_playback_url(&mut keep, &playback);
+        assert_eq!(keep["video_url"], "https://old.example/a.m3u8");
+    }
 
     #[test]
     fn new_playback_streams_fill_legacy_url_fields() {

@@ -1041,16 +1041,50 @@ mod tests {
         assert!(seg.body().len() > 1000);
         println!("playback+hls+seg ok: m3u8_len={} seg_len={}", hls_txt.len(), seg.body().len());
 
-        // 5. 搜索 / 排行 / 帖子 / 评论
+        // 5. 全部分类频道 + 搜索 / 排行 / 帖子 / 帖子播放 / 评论
+        for path in [
+            "/api/videos/category/ai-duanju?page=1&size=8",
+            "/api/videos/category/ai-manju?page=1&size=8",
+            "/api/videos/sort/new?page=1&size=8",
+            "/api/videos?page=1&size=8&sort=hot_window",
+        ] {
+            let ch = crate::net::edge(origin, "GET", path, None, None)
+                .await
+                .unwrap_or_else(|e| panic!("channel {path} failed: {e}"));
+            let ch_items = ch["items"].as_array().expect("channel items");
+            assert!(!ch_items.is_empty(), "channel {path} should not be empty");
+        }
         let _search = crate::net::edge(origin, "GET", "/api/search?q=a&page=1&size=3", None, None)
             .await
             .expect("search");
-        let _rank = crate::net::edge(origin, "GET", "/api/ranks/hot", None, None)
-            .await
-            .expect("rank");
-        let _posts = crate::net::edge(origin, "GET", "/api/posts?page=1&size=3", None, None)
+        for kind in ["hot", "recommend", "potential"] {
+            let r = crate::net::edge(origin, "GET", &format!("/api/ranks/{kind}"), None, None)
+                .await
+                .unwrap_or_else(|e| panic!("rank {kind} failed: {e}"));
+            assert!(!r["items"].as_array().expect("rank items").is_empty());
+        }
+        let posts = crate::net::edge(origin, "GET", "/api/posts?page=1&size=3", None, None)
             .await
             .expect("posts");
+        let pid = posts["items"][0]["id"].as_i64().expect("post id");
+        let _post_detail = crate::net::edge(origin, "GET", &format!("/api/posts/{pid}"), None, None)
+            .await
+            .expect("post detail");
+        let post_pb = crate::net::edge(
+            origin,
+            "POST",
+            &format!("/api/posts/{pid}/playback"),
+            Some(json!({})),
+            None,
+        )
+        .await
+        .expect("post playback");
+        assert!(
+            post_pb["videos"][0]["url"]
+                .as_str()
+                .is_some_and(|u| u.starts_with("https://")),
+            "post playback missing video url: {post_pb}"
+        );
         let _comments = crate::net::edge(
             origin,
             "GET",
@@ -1060,7 +1094,7 @@ mod tests {
         )
         .await
         .expect("comments");
-        println!("search/rank/posts/comments ok");
+        println!("channels(4)/ranks(3)/search/posts+playback/comments ok");
 
         // 6. user 分域加密握手 + 调用验真（未登录应返回 401，证明握手与加解密成功）
         let me_err = crate::net::edge(origin, "GET", "/api/account/me", None, None)
