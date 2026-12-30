@@ -2,7 +2,7 @@ name: Check built-in HTTPS home routes
 on:
   push:
     branches: [fix/android-category-410]
-    paths: ['.github/workflows/direct-home.yml','ci/check_direct_home.py','ci/direct_guest.rs','ci/prepare_guest_routes.py','ci/guest_routes.sha256']
+    paths: ['.github/workflows/direct-home.yml','ci/check_direct_home.py','ci/direct_guest.rs','ci/fixture_https.rs','ci/prepare_guest_routes.py','ci/guest_routes.sha256']
 permissions:
   contents: read
 jobs:
@@ -42,3 +42,23 @@ jobs:
         run: |
           cat ../ci/direct_guest.rs >> src/lines.rs
           cargo test --quiet --locked --lib --no-default-features lines::route_guest_ci::published_guest_status -- --ignored --nocapture
+      - name: Reject a real untrusted loopback certificate, then retrieve the live guest page
+        run: |
+          set -euo pipefail
+          python3 ci/prepare_guest_routes.py
+          cd src-tauri
+          # Instrument only the first request in the disposable Linux test tree.
+          python3 - <<'PY'
+          from pathlib import Path
+          p=Path("src/api.rs")
+          s=p.read_text()
+          key='edge(&origin, "GET", &path, None, token.as_deref())).await'
+          assert s.count(key)==1
+          p.write_text(s.replace(key,"fixture_https::primary"+key[4:])+Path("../ci/fixture_https.rs").read_text())
+          PY
+          d="$(mktemp -d)"
+          openssl req -x509 -newkey rsa:2048 -nodes -days 1 -keyout "$d/key" -out "$d/cert" -subj /CN=localhost -addext "subjectAltName=IP:127.0.0.1" 2>/dev/null
+          openssl s_server -accept 127.0.0.1:18443 -cert "$d/cert" -key "$d/key" -www -quiet >/dev/null 2>&1 &
+          server=$!
+          trap 'kill "$server" 2>/dev/null || true; rm -f "$d/key" "$d/cert"; rmdir "$d"' EXIT
+          cargo test --quiet --locked --lib --no-default-features api::fixture_https::untrusted_certificate_and_verified_guest_route -- --ignored --nocapture
