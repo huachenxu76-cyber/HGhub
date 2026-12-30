@@ -239,6 +239,8 @@ def wait(pid,phase,condition,timeout=80,control=False):
             return result
     # Emit coordinates and safe shapes, never text received from the source.
     def shape(s):
+        if any(s.startswith(t) for t in ("当前：","当前:","固定线路","镜像线路","线路","设置","网络")):
+            return "settings-row"
         if s in TABS | SOCIAL | SORT | {"全部","返回","选集","详情","关闭","简介","作者","共","部","集","已完结","退出全屏"}:
             return s
         if any(s.startswith(v) for v in HEADERS):
@@ -547,6 +549,17 @@ def set_transport(mode):
     check(direct("selected transport")==mode,"wrong default link")
 
 
+def network_button(ls,w,h):
+    # Android WebView may concatenate the row title and current host.
+    for title,left,top,right,bottom in getattr(ls,"buttons",[]):
+        if title.startswith("线路") and right-left>w*.55 and bottom-top<h*.15 and top>.25*h and bottom<h*.97:
+            return (left+right)//2,(top+bottom)//2
+    for title,x,y in ls:
+        if title.startswith("线路") and .27*h<y<.94*h:
+            return x,y
+    return None
+
+
 def test_published_route(pid):
     # Tap a verified entry in the normal UI on a fresh, anonymous emulator.
     # Check its SHA-256 against the same build list. Do not print any URL.
@@ -554,13 +567,26 @@ def test_published_route(pid):
     def open_lines(proc):
         tap(wait(proc,"profile tab",lambda ls,ns:TABS<=ns and point(ls,"我的")))
         tap(wait(proc,"settings button",lambda ls,ns:point(ls,"设置")))
-        tap(wait(proc,"network settings",lambda ls,ns:point(ls,"线路")))
+        wait(proc,"settings panel",lambda ls,ns:"返回" in ns and any("外观" in v for v in ns))
+        w,h=size()
+        for _ in range(3):
+            ls=snapshot(proc)
+            button=network_button(ls,w,h)
+            if button:
+                log("OK network settings row")
+                tap(button)
+                return
+            shell("input","swipe",str(w//2),str(int(.81*h)),str(w//2),str(int(.53*h)),"540")
+            time.sleep(.8)
+        raise Failure("network settings row unavailable")
     open_lines(pid)
     def route(ls,ns):
         if "固定线路" not in ns:
             return None
         for name,x,y in ls:
-            for host in re.findall(r"(?:https://)?([A-Za-z0-9.-]+[.][A-Za-z0-9-]+)", name):
+            if name.startswith(("当前：","当前:")):
+                continue
+            for host in re.findall(r"([A-Za-z0-9.-]+[.][A-Za-z0-9-]+)", name.replace("https://"," ")):
                 url="https://"+host.lower()
                 if hashlib.sha256(url.encode()).hexdigest() in allow:
                     return host.lower(), (x,y)
@@ -568,7 +594,7 @@ def test_published_route(pid):
     host,button=wait(pid,"approved published route present",route,timeout=45)
     tap(button)
     def applied(ls,ns):
-        return any(v.startswith(("当前：","当前:")) and v.endswith(host) for v in ns)
+        return any(("当前："+host) in v or ("当前:"+host) in v for v in ns)
     wait(pid,"selected guest origin confirmed",applied,timeout=22)
     pid=start()
     wait(pid,"cold start with guest preference: live home",lambda ls,ns:TABS<=ns and home(ls,ns))
