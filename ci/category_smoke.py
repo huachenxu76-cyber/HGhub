@@ -61,7 +61,7 @@ def install(apk, upgrade=False):
     check(required in shell("getprop","ro.product.cpu.abilist").split(","), "unsupported ABI")
     digest = hashlib.sha256(apk.read_bytes()).hexdigest()
     if not upgrade:
-        check(digest=="0155b17888e883ee668eddafc4509a40cc3d1bc80633ecfa9aa095bb5d13cb07", "wrong control APK")
+        check(digest=="76027353f29e418658eac585e1ed08f8dcd6c47dd9acbefd480abd35ccfe6ff5", "wrong control APK")
     check("Success" in adb("install","-r",str(apk.resolve()),timeout=120), "install failed")
     remote = shell("pm","path",APP).removeprefix("package:")
     check(re.fullmatch(r"/data/app/[-_a-zA-Z0-9.~+=/]+/base\.apk",remote), "wrong installed package")
@@ -69,7 +69,9 @@ def install(apk, upgrade=False):
     shell("input","keyevent","KEYCODE_WAKEUP")
     shell("wm","dismiss-keyguard")
     print("Installed",required,"upgrade" if upgrade else "fresh", "SHA-256",digest,"matches installed APK",flush=True)
-    check(("versionName=" + ("1.2.3" if upgrade else "1.2.2")) in shell("dumpsys","package",APP), "wrong app version")
+    expected = "1.2.4" if upgrade else "1.2.3"
+    check(re.search(r"(?m)^\s*versionName="+re.escape(expected)+r"\s*$", shell("dumpsys","package",APP)), "wrong app version")
+    log("Verified installed version",expected)
 
 
 class Labels(list):
@@ -340,7 +342,7 @@ def scan(pid,expected,target=None,control=False,reverse=False):
         shell("input","swipe",str(w//2),str(int(h*a)),str(w//2),str(int(h*b)),"780")
         time.sleep(.6)
     if control:
-        log("Control 1.2.2 observed HTTP 410",saw_410,"affected headers",len(seen.intersection(AFFECTED)))
+        log("Control 1.2.3 observed HTTP 410",saw_410,"affected headers",len(seen.intersection(AFFECTED)))
         return
     raise Failure("category footer or target not reached")
 
@@ -399,6 +401,7 @@ def verify_channel(apk_key,expected,pid=None):
         return re.search(r"共[1-9]\d*集",line) and point(ls,"关闭")
     tap(wait(pid,"matching detail title and episode count",detail_check))
     tap(wait(pid,"full-screen button",lambda ls,ns:"选集" not in ns and player(ls,ns,apk_key) and point(ls,"全屏")))
+    direct("before playback clock samples")
     first=None
     def playback(ls,ns):
         nonlocal first
@@ -411,6 +414,171 @@ def verify_channel(apk_key,expected,pid=None):
     wait(pid,"full-screen playback clock advanced",playback,110)
 
 
+
+# Parse only the live ConnectivityService section, never historical events,
+# NetworkRequests, addresses or account-dependent fields.
+def default_transport(dump):
+    m = re.search(r"(?im)^\s*Active default network:\s*([^\s]+)", dump)
+    if not m:
+        return "UNKNOWN"
+    if m[1].lower() in ("none", "null", "-1"):
+        return "OFFLINE"
+    if not m[1].isdigit():
+        return "UNKNOWN"
+    active = m[1]
+    section = re.split(r"(?im)^\s*Current Networks:[ \t]*$", dump, maxsplit=1)
+    if len(section) != 2:
+        return "UNKNOWN"
+    agents = re.split(r"(?m)^(?=[ \t]*NetworkAgentInfo[ \t\[{])", section[1])
+    result = "UNKNOWN"
+    for record in agents[1:]:
+        # Agent capabilities precede any appended per-UID requests.
+        row = record.splitlines()[0]
+        ident = re.search(r"\bnetwork\{(\d+)\}|\bnetwork\((\d+)\)|-\s*(\d+)\s*\]", row)
+        cap = re.search(r"\bTransports:\s*([A-Z0-9_|& ,]+?)\s+Capabilities:\s*([A-Z0-9_&|]+)", row)
+        if not cap or not ident:
+            continue
+        transports = set(re.findall(r"[A-Z0-9_]+", cap[1]))
+        flags = set(re.findall(r"[A-Z0-9_]+", cap[2]))
+        if "VPN" in transports:
+            return "VPN"
+        if active not in ident.groups():
+            continue
+        if "NOT_VPN" not in flags:
+            return "VPN_UNPROVEN"
+        if not {"VALIDATED", "INTERNET"} <= flags:
+            return "PENDING"
+        if re.search(r"\bHttpProxy:\s*(?!null\b)(?=\S)", row, re.I):
+            return "PROXY"
+        result = next((v for v in ("WIFI", "CELLULAR", "ETHERNET") if v in transports), "UNKNOWN")
+    return result
+
+
+def transport():
+    return default_transport(shell("dumpsys", "connectivity", timeout=12))
+
+
+def direct(phase):
+    for setting in ("http_proxy","global_http_proxy_host","global_proxy_pac_url"):
+        proxy = shell("settings","get","global",setting)
+        check(proxy in ("", "null", ":0"), "global proxy configured")
+    end=time.monotonic()+65
+    while True:
+        net = transport()
+        if net in ("CELLULAR","WIFI","ETHERNET"):
+            log("OK",phase,net,"INTERNET VALIDATED NOT_VPN, no Android global proxy")
+            return net
+        check(net not in ("VPN","PROXY"),"unexpected tunnel or proxy")
+        if time.monotonic()>=end:
+            dump=shell("dumpsys","connectivity",timeout=12)
+            for row in dump.splitlines():
+                if row.strip().startswith(("Active default network:","Current Networks:","NetworkAgentInfo")):
+                    log("Connectivity markers", re.findall(r"Active default network|Current Networks|NetworkAgentInfo|network[{(]|Transports:|Capabilities:|NOT_VPN|INTERNET|VALIDATED|WIFI|CELLULAR|ETHERNET|HttpProxy:|VPN",row)[:22])
+            raise Failure("default transport not verified: "+net)
+        time.sleep(2)
+
+
+def recovery():
+    # Only call on the disposable emulator after the verified upgrade.
+    # Never modify the Android VPN, TLS, DNS or app-private configuration.
+    initial = direct("before interruption")
+    if initial == "ETHERNET":
+        log("SKIP radio interruption: default Ethernet")
+        return None
+    wifi = shell("settings","get","global","wifi_on")
+    data = shell("settings","get","global","mobile_data")
+    if wifi not in ("0","1","null") or data not in ("0","1","null"):
+        log("SKIP radio interruption: nonstandard initial radio state")
+        return None
+    changed = []
+    try:
+        for service,state in (("data",data),("wifi",wifi)):
+            if state != "0" or initial == ("WIFI" if service=="wifi" else "CELLULAR"):
+                changed.append(service)
+                shell("svc",service,"disable",optional=True)
+        end=time.monotonic()+20
+        while transport()!="OFFLINE":
+            if time.monotonic()>=end:
+                log("SKIP radio interruption: default link remains available")
+                return None
+            time.sleep(1)
+        log("OK offline: Android has no active default network")
+        pid=start()
+        wait(pid,"offline start reached navigation",lambda ls,ns:TABS<=ns,timeout=60,control=True)
+        wait(pid,"offline error with retry and line controls",
+             lambda ls,ns: {"重试","切换线路"}<=ns and any("首页加载失败" in v for v in ns),
+             timeout=45,control=True)
+        check(transport()=="OFFLINE","offline check interrupted")
+    finally:
+        for service in reversed(changed):
+            shell("svc",service,"enable",optional=True)
+        direct("after radio restoration")
+
+    deadline=time.monotonic()+45
+    tapped=False
+    while True:
+        labels=snapshot(pid)
+        names={v for v,_,_ in labels}
+        if TABS<=names and home(labels,names):
+            inspect(labels)
+            log("OK live home after reconnect, same process, recovery",
+                "one manual retry" if tapped else "automatic")
+            return pid
+        if time.monotonic()>=deadline:
+            retry=point(labels,"重试")
+            check(not tapped and retry is not None,"home not recovered after reconnect")
+            tap(retry)
+            tapped=True
+            deadline=time.monotonic()+80
+        time.sleep(1)
+
+
+def set_transport(mode):
+    check(mode in ("WIFI","CELLULAR"),"missing transport")
+    if mode=="CELLULAR":
+        shell("svc","data","enable")
+        shell("svc","wifi","disable")
+    else:
+        shell("svc","wifi","enable")
+    deadline=time.monotonic()+65
+    while transport()!=mode:
+        check(time.monotonic()<deadline,"requested emulator transport unavailable")
+        time.sleep(1)
+    check(direct("selected transport")==mode,"wrong default link")
+
+
+def test_published_route(pid):
+    # Tap a verified entry in the normal UI on a fresh, anonymous emulator.
+    # Check its SHA-256 against the same build list. Do not print any URL.
+    allow=set(Path("ci/guest_routes.sha256").read_text().splitlines())
+    def open_lines(proc):
+        tap(wait(proc,"profile tab",lambda ls,ns:TABS<=ns and point(ls,"我的")))
+        tap(wait(proc,"settings button",lambda ls,ns:point(ls,"设置")))
+        tap(wait(proc,"network settings",lambda ls,ns:point(ls,"线路")))
+    open_lines(pid)
+    def route(ls,ns):
+        if "固定线路" not in ns:
+            return None
+        for name,x,y in ls:
+            for host in re.findall(r"(?:https://)?([A-Za-z0-9.-]+[.][A-Za-z0-9-]+)", name):
+                url="https://"+host.lower()
+                if hashlib.sha256(url.encode()).hexdigest() in allow:
+                    return host.lower(), (x,y)
+        return None
+    host,button=wait(pid,"approved published route present",route,timeout=45)
+    tap(button)
+    def applied(ls,ns):
+        return any(v.startswith(("当前：","当前:")) and v.endswith(host) for v in ns)
+    wait(pid,"selected guest origin confirmed",applied,timeout=22)
+    pid=start()
+    wait(pid,"cold start with guest preference: live home",lambda ls,ns:TABS<=ns and home(ls,ns))
+    open_lines(pid)
+    wait(pid,"active guest route after load confirmed",applied,timeout=25)
+    pid=start()
+    wait(pid,"real guest cards after relaunch",lambda ls,ns:TABS<=ns and home(ls,ns))
+    return pid
+
+
 def main():
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument("--old",type=Path,required=True)
@@ -420,9 +588,10 @@ def main():
     p.add_argument("--skip-control",action="store_true",help="Install the old app but skip launching it")
     args=p.parse_args()
     try:
-        links=shell("dumpsys","connectivity",optional=True)
-        print("Network connected", "VALIDATED" in links, flush=True)
         install(args.old)
+        direct("baseline")
+        mode=os.environ["LINK_MODE"]
+        set_transport(mode)
         if not args.skip_control:
             try:
                 pid=start()
@@ -434,12 +603,20 @@ def main():
         expected=set(HEADERS)-(set(AFFECTED) if args.retired else set())
         targets=(TARGETS[args.target],) if args.target else (NORMAL if args.retired else AFFECTED)
         try:
+            direct("before direct cold start")
             pid=start()
             wait(pid,"real home card",lambda ls,ns: TABS<=ns and home(ls,ns))
+            if mode=="WIFI":
+                pid=recovery() or pid
+                set_transport(mode)
+            else:
+                pid=test_published_route(pid)
+            check(direct("before media checks")==mode,"default link changed")
             overview(pid)
             scan(pid,expected)
             for i,target in enumerate(targets):
                 verify_channel(target,expected,pid if i==0 else None)
+                check(direct("after playback clock advance")==mode,"link changed during playback")
         finally:
             shell("am","force-stop",APP,optional=True)
     except Failure as e:
@@ -448,7 +625,7 @@ def main():
     except Exception as e:
         log("Android test failed",type(e).__name__)
         return 1
-    log("PASS: signed ARM64 upgrade, channel inventory, matching details and playback, channels tested",len(targets))
+    log("PASS: signed ARM64 upgrade, direct Android transport, matching details, advancing playback clock, channels tested",len(targets))
     return 0
 
 

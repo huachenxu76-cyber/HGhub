@@ -1,4 +1,4 @@
-name: Android 15 channel verification
+name: Android 15 direct connection and playback
 on:
   push:
     branches: [fix/android-category-410]
@@ -11,11 +11,14 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [long]
+        mode: [WIFI, CELLULAR]
     env:
       API_LEVEL: "35"
-      TARGET: ${{ matrix.target }}
-    timeout-minutes: 18
+      CANDIDATE_RUN: "52653317893"
+      CANDIDATE_HEAD: "08e25147cc81bef01dd46fe849bab66951f38493"
+      CANDIDATE_SHA256: "8ca144e496e0a2b85d91e16ce4ad914720081cc2a5db0f9a143dfe4da250063a"
+      LINK_MODE: ${{ matrix.mode }}
+    timeout-minutes: 21
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -25,35 +28,36 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          test "$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/52041252452" --jq .head_sha)" = "092246c7a432a42059f00088ad30a0c1d04099d3"
-      - uses: actions/download-artifact@v4
-        with:
-          github-token: ${{ github.token }}
-          run-id: 51997026178
-          name: android
-          path: previous
+          set -euo pipefail
+          [[ "$CANDIDATE_RUN" =~ ^[0-9]+$ && "$CANDIDATE_HEAD" =~ ^[0-9a-f]{40}$ && "$CANDIDATE_SHA256" =~ ^[0-9a-f]{64}$ ]]
+          test "$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/52041252452" --jq '[.head_sha,.conclusion]|join(" ")')" = "092246c7a432a42059f00088ad30a0c1d04099d3 success"
+          test "$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$CANDIDATE_RUN" --jq '[.head_sha,.conclusion]|join(" ")')" = "$CANDIDATE_HEAD success"
       - uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
           run-id: 52041252452
           name: android
+          path: previous
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ env.CANDIDATE_RUN }}
+          name: android
           path: candidate
       - name: Verify both APKs with the Android SDK
         run: |
           set -euo pipefail
-          echo '0155b17888e883ee668eddafc4509a40cc3d1bc80633ecfa9aa095bb5d13cb07  previous/HGhub_1.2.2_arm64.apk' | sha256sum -c
-          echo '76027353f29e418658eac585e1ed08f8dcd6c47dd9acbefd480abd35ccfe6ff5  candidate/HGhub_1.2.3_arm64.apk' | sha256sum -c
+          echo '76027353f29e418658eac585e1ed08f8dcd6c47dd9acbefd480abd35ccfe6ff5  previous/HGhub_1.2.3_arm64.apk' | sha256sum -c
+          printf '%s  candidate/HGhub_1.2.4_arm64.apk\n' "$CANDIDATE_SHA256" | sha256sum -c
           signer="$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -1)"
-          for apk in previous/HGhub_1.2.2_arm64.apk candidate/HGhub_1.2.3_arm64.apk; do
+          for apk in previous/HGhub_1.2.3_arm64.apk candidate/HGhub_1.2.4_arm64.apk; do
             "$signer" verify --print-certs "$apk" | grep -i -F 'certificate SHA-256 digest: e9eeb01c794457b71d683a1044f63b622c8416085e7350a3ba8a0aec25891c28'
           done
       - name: Start a disposable Android 15 emulator
         run: bash ci/boot_emulator.sh
-      - name: Update without uninstalling and open live categories
+      - name: Upgrade in place, verify direct startup, reconnect and play
         run: |
-          extra=()
-          if [[ "$TARGET" != short ]]; then extra+=(--skip-control); fi
-          python3 ci/category_smoke.py --old previous/HGhub_1.2.2_arm64.apk candidate/HGhub_1.2.3_arm64.apk --retired --target "$TARGET" "${extra[@]}"
+          python3 ci/category_smoke.py --old previous/HGhub_1.2.3_arm64.apk candidate/HGhub_1.2.4_arm64.apk --retired --target long --skip-control
       - name: Check if the emulator is still online
         if: failure()
         run: |
