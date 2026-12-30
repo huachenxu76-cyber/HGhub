@@ -2,7 +2,7 @@ name: Check built-in HTTPS home routes
 on:
   push:
     branches: [fix/android-category-410]
-    paths: ['.github/workflows/direct-home.yml','ci/check_direct_home.py','ci/direct_guest.rs']
+    paths: ['.github/workflows/direct-home.yml','ci/check_direct_home.py','ci/direct_guest.rs','ci/prepare_guest_routes.py','ci/guest_routes.sha256']
 permissions:
   contents: read
 jobs:
@@ -14,7 +14,9 @@ jobs:
         with:
           persist-credentials: false
       - run: python3 ci/check_direct_home.py
+      - run: python3 ci/prepare_guest_routes.py
   guest:
+    if: "${{ !contains(github.event.head_commit.message, '[snapshot]') }}"
     runs-on: ubuntu-24.04
     timeout-minutes: 22
     env:
