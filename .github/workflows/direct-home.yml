@@ -1,0 +1,16 @@
+name: Check built-in HTTPS home routes
+on:
+  push:
+    branches: [fix/android-category-410]
+    paths: ['.github/workflows/direct-home.yml','ci/check_direct_home.py']
+permissions:
+  contents: read
+jobs:
+  direct:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: python3 ci/check_direct_home.py
