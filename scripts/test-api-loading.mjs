@@ -42,6 +42,41 @@ try {
   assert.equal(await page.locator(".spinner").count(), 0);
   report.passed.push("Home: 404 ends loading, readable error, explicit retry, empty result");
 
+  const onlineBurst = () => page.evaluate(() => {
+    window.dispatchEvent(new Event("online"));
+    window.dispatchEvent(new Event("online"));
+  });
+  const waitCalls = n => page.waitForFunction(n => window.apiLoadingFixture.history.length >= n, n);
+  await page.goto(`${origin}tests/api-loading.html?page=home`);
+  await waitCalls(1);
+  await complete("api_feed", "", "tls");
+  await visible(page.getByText(/服务器证书验证失败/));
+  await visible(page.getByRole("button", { name: "重试", exact: true }));
+  assert.doesNotMatch(await page.locator("body").innerText(), /fixture\.invalid|invalid peer|OtherError/);
+  assert.doesNotMatch(await page.evaluate(() => window.apiLoadingFixture.debug.join(" ")), /fixture\.invalid/);
+  await onlineBurst();
+  await waitCalls(2);
+  await complete("api_feed", "", "tls");
+  await visible(page.getByText(/服务器证书验证失败/));
+  assert.equal((await calls()).length, 2, "Duplicate online events must trigger one retry");
+  await page.getByRole("button", { name: "切换线路", exact: true }).click();
+  await page.getByText("测试备用线路", { exact: true }).click();
+  await waitCalls(3);
+  await complete("api_feed", "", "empty");
+  await visible(page.getByText("暂无视频", { exact: true }));
+  assert.equal((await calls()).length, 3);
+  report.passed.push("Home: sanitized TLS errors, coalesced online retry and manual line selection");
+  await page.goto(`${origin}tests/api-loading.html?page=home`);
+  await waitCalls(1);
+  await onlineBurst();
+  assert.equal((await calls()).length, 1, "Do not race the initial request");
+  await complete("api_feed", "", "tls");
+  await waitCalls(2);
+  await complete("api_feed", "", "empty");
+  await visible(page.getByText("暂无视频", { exact: true }));
+  assert.equal((await calls()).length, 2);
+  report.passed.push("Home: online event during a failing request schedules one follow-up");
+
   await page.goto(`${origin}tests/api-loading.html`);
   await page.waitForFunction(() => window.apiLoadingFixture.ready);
   await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));

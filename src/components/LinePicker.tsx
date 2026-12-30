@@ -92,6 +92,7 @@ export default function LinePicker({ open, onClose }: { open: boolean; onClose: 
       const next = await api.lineSet(url);
       if (next !== state?.base) setUser(null);
       setState((s) => (s ? { ...s, base: next } : s));
+      window.dispatchEvent(new Event("hg:line-changed"));
       toast(`线路已切换到 ${hostOf(next)}，跨站点需重新登录`, "ok");
     } catch (e) {
       toast((e as Error).message || "切换失败", "info");
@@ -117,7 +118,7 @@ export default function LinePicker({ open, onClose }: { open: boolean; onClose: 
       <div className="flex-1 scroll-y px-3 pb-4">
         <div className="flex items-center gap-2 px-1 mt-1 mb-1.5">
           <span className="text-[10.5px] font-semibold text-dim tracking-wide">固定线路</span>
-          <span className="text-[10px] text-dim">需代理 / 非大陆网络</span>
+          <span className="text-[10px] text-dim">可用性取决于当前网络</span>
           <button onClick={() => probe(fixed, "fixed")} disabled={busyAll || !fixed.length}
             className="ml-auto text-[10.5px] text-primary pressable disabled:opacity-50">
             {probing === "fixed" ? "检测中…" : "全部检测"}
@@ -165,7 +166,7 @@ export default function LinePicker({ open, onClose }: { open: boolean; onClose: 
         )}
 
         <div className="text-[10px] text-dim leading-relaxed px-1 mt-4">
-          切换后立即生效，请求链路与数据模型不变。不做自动检测 / 自动切换，只有点「检测」时才探测一次。
+          游客首页连接失败时，会尝试通过验证的备用线路。已登录账号不会自动切换，手动切换站点后需重新登录。
         </div>
       </div>
     </div>

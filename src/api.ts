@@ -52,7 +52,15 @@ async function call<T>(cmd: string, args?: Record<string, unknown>): Promise<T> 
     return (await invoke(cmd, args)) as T;
   } catch (e) {
     const msg = typeof e === "string" ? e : "请求失败，请检查网络";
-    // 落盘完整错误链（dns error / connection refused / 证书错误…），toast 只显示截断版
+    if (/invalid peer certificate|certificate verify failed|certificate (?:has )?expired|unknownissuer|certnotvalidforname|证书/i.test(msg)) {
+      logLine(`[api] ${cmd} → TLS certificate rejected`);
+      throw new Error("服务器证书验证失败，已停止连接。请检查手机日期和时间，或切换线路后重试。");
+    }
+    // Keep endpoint details out of the recovery screen.
+    if (cmd === "api_feed" && !msg.startsWith("HTTP ") && /timed? ?out|connect error|client error \(connect\)|dns|超时|error sending request/i.test(msg)) {
+      logLine("[api] api_feed → network unavailable");
+      throw new Error("暂时连不上服务器。网络恢复后会自动重试，也可以切换线路。");
+    }
     logLine(`[api] ${cmd} → ${msg}`);
     const status = /^HTTP (\d{3})\b/.exec(msg)?.[1];
     if (status === "410" && cmd === "api_category") throw new ChannelGoneError();
@@ -82,7 +90,7 @@ export const api = {
   logout: () => call<{ ok: boolean }>("api_logout"),
   me: () => call<User>("api_me"),
 
-  feed: (page = 1, size = 20) => call<Paged<VideoCard>>("api_feed", { page, size }),
+  feed: (page = 1, size = 20) => call<Paged<VideoCard> & { auto_switched?: boolean }>("api_feed", { page, size }),
   videoChannels: () => call<string[]>("api_video_channels"),
   category: (cate: string, page = 1, size = 20) =>
     call<Paged<VideoCard>>("api_category", { cate, page, size }),

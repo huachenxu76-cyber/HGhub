@@ -8,12 +8,64 @@ use tauri_plugin_opener::OpenerExt;
 
 pub struct Api {
     pub session: SessionStore,
+    // Serialize the final route change with explicit line choices and sign-in completion.
+    line_version: std::sync::Mutex<u64>,
 }
 
 impl Api {
     pub fn new() -> Self {
         Self {
             session: SessionStore::new(),
+            line_version: std::sync::Mutex::new(0),
+        }
+    }
+
+    fn is_guest(&self) -> bool {
+        self.session.current.lock().is_ok_and(|s| s.token.is_empty())
+    }
+
+    fn adopt_guest(&self, expected: &str, revision: u64, target: &str) -> Result<(), String> {
+        let mut current = self.line_version.lock().map_err(|_| "无法确认当前线路")?;
+        if *current != revision || !self.is_guest() || base() != expected {
+            return Err("账号或线路已变化，请重试".into());
+        }
+        crate::net::use_guest_route(expected, target)?;
+        *current += 1;
+        Ok(())
+    }
+
+    async fn first_page(&self, size: u32) -> Result<Value, String> {
+        use std::time::Duration;
+        let (revision, origin, guest) = {
+            let rev = self.line_version.lock().map_err(|_| "无法确认当前线路")?;
+            (*rev, base(), self.is_guest())
+        };
+        // The user may have switched networks or just disabled a VPN.
+        crate::net::refresh_client();
+        let path = format!("/api/videos?page=1&size={size}");
+        let token = self.session.token(&origin);
+        let auto = guest && token.is_none() && crate::network_policy::strict_security()
+            && crate::home::recognized(&origin);
+        let limit = if auto { 6 } else { 15 };
+        let result = tokio::time::timeout(Duration::from_secs(limit),
+            edge(&origin, "GET", &path, None, token.as_deref())).await
+            .unwrap_or_else(|_| Err("首页连接超时".into()));
+        match result {
+            Ok(mut data) => {
+                if base() != origin { return Err("线路已变化，请重试".into()); }
+                if let Some(obj) = data.as_object_mut() { obj.remove("auto_switched"); }
+                Ok(data)
+            }
+            Err(cause) => {
+                if auto && base() == origin && self.is_guest() {
+                    if let Some((target, mut page)) = crate::home::recover(&origin, size, &cause).await {
+                        self.adopt_guest(&origin, revision, target)?;
+                        page["auto_switched"] = json!(true);
+                        return Ok(page);
+                    }
+                }
+                Err(cause)
+            }
         }
     }
 
@@ -69,8 +121,11 @@ pub async fn line_state() -> Result<Value, String> {
 /// 手动切换线路：立即生效并落盘（下次启动沿用）。
 #[tauri::command]
 pub async fn line_set(state: State<'_, Api>, url: String) -> Result<String, String> {
+    let mut version = state.line_version.lock().map_err(|_| "无法选择线路")?;
     let previous = base();
     let next = crate::net::set_base(&url)?;
+    *version += 1;
+    crate::net::refresh_client();
     if previous != next {
         state.session.clear();
     }
@@ -332,6 +387,7 @@ pub async fn api_login(
         .ok_or_else(|| "登录返回缺少 token".to_string())?
         .to_string();
     let user = data.get("user").cloned().unwrap_or(Value::Null);
+    let _guard = state.line_version.lock().map_err(|_| "无法确认当前线路")?;
     if base() != origin {
         return Err("登录期间线路已变化，请重新登录".into());
     }
@@ -369,6 +425,7 @@ pub async fn api_register(
         .ok_or_else(|| "注册返回缺少 token".to_string())?
         .to_string();
     let user = data.get("user").cloned().unwrap_or(Value::Null);
+    let _guard = state.line_version.lock().map_err(|_| "无法确认当前线路")?;
     if base() != origin {
         return Err("注册期间线路已变化，请重新登录".into());
     }
@@ -397,6 +454,7 @@ pub async fn api_me(state: State<'_, Api>) -> Result<Value, String> {
     let origin = base();
     let token = state.session.token(&origin);
     let me = edge(&origin, "GET", "/api/account/me", None, token.as_deref()).await?;
+    let _guard = state.line_version.lock().map_err(|_| "无法确认当前线路")?;
     if base() != origin {
         return Err("读取账号期间线路已变化".into());
     }
@@ -410,9 +468,10 @@ pub async fn api_me(state: State<'_, Api>) -> Result<Value, String> {
 
 #[tauri::command]
 pub async fn api_feed(state: State<'_, Api>, page: u32, size: u32) -> Result<Value, String> {
-    state
-        .get(&format!("/api/videos?page={page}&size={size}"))
-        .await
+    if page != 1 {
+        return state.get(&format!("/api/videos?page={page}&size={size}")).await;
+    }
+    state.first_page(size).await
 }
 
 // The historical directory retains retired routes. The active menu drives the UI.
@@ -657,6 +716,19 @@ pub async fn api_post_comments(
 mod tests {
     use super::{has_play_url, is_newer, normalize_play_info};
     use serde_json::{json, Value};
+
+    #[test]
+    fn guest_change_cannot_override_login_or_manual_selection() {
+        let api = super::Api::new();
+        let origin = super::base();
+        assert!(api.is_guest());
+        *api.line_version.lock().unwrap() = 1;
+        assert!(api.adopt_guest(&origin, 0, &origin).is_err());
+        api.session.set(&origin, "fixture".into(), json!({"id":42}));
+        assert!(!api.is_guest());
+        assert!(api.adopt_guest(&origin, 1, &origin).is_err());
+        assert_eq!(api.session.token(&origin).as_deref(),Some("fixture"));
+    }
 
     #[test]
     fn active_video_menu_uses_codes_only() {

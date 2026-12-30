@@ -1,4 +1,4 @@
-name: Build Android category fix
+name: Android direct connection recovery
 on:
   push:
     branches: [fix/android-category-410]
@@ -16,6 +16,8 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Prepare approved guest routes
+        run: python3 ci/prepare_guest_routes.py
       - name: 版本号对齐 tag
         id: ver
         shell: bash
@@ -106,6 +108,7 @@ jobs:
           test "$found" = 1 && test -s "$out"
           "$APKSIGNER" verify --verbose --print-certs "$out" > "$RUNNER_TEMP/signature-check.txt"
           grep -F "certificate SHA-256 digest: e9eeb01c794457b71d683a1044f63b622c8416085e7350a3ba8a0aec25891c28" "$RUNNER_TEMP/signature-check.txt"
+          python3 ci/prepare_guest_routes.py "$out"
           sha256sum "$out"
           ls -lh artifacts
 

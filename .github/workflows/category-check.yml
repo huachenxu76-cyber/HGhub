@@ -25,14 +25,18 @@ jobs:
           cache-on-failure: true
       - name: Prepare Tauri Linux tests
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf
+          sudo apt-get -o Acquire::Retries=1 -o Acquire::http::Timeout=20 update -qq
+          sudo apt-get -o Acquire::Retries=1 -o Acquire::http::Timeout=20 install -y --no-install-recommends libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf
+      - run: python3 ci/prepare_guest_routes.py
       - name: Run offline tests
         working-directory: src-tauri
         run: cargo test --quiet --locked --lib --no-default-features
       - name: Check live channel previews, full lists and matching details
         working-directory: src-tauri
         run: cargo test --quiet --locked --lib --no-default-features api::tests::live_active_categories -- --ignored --nocapture
+      - name: Reproduce primary TLS rejection with live guest fallback
+        working-directory: src-tauri
+        run: cargo test --quiet --locked --lib --no-default-features home::tests::live_guest_recovery -- --ignored --nocapture
   frontend:
     runs-on: ubuntu-24.04
     timeout-minutes: 8

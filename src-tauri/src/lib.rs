@@ -1,5 +1,6 @@
 mod api;
 mod edge_crypto;
+mod home;
 mod lines;
 mod logging;
 #[cfg(target_os = "macos")]

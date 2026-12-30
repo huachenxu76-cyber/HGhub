@@ -109,6 +109,22 @@ pub fn set_base(url: &str) -> Result<String, String> {
     Ok(next)
 }
 
+/// Session-only. Never overwrite the user's saved preference with an automatic guest route.
+pub(crate) fn use_guest_route(expected: &str, next: &str) -> Result<(), String> {
+    if !network_policy::strict_security() || !crate::home::recognized(next) {
+        return Err("无法自动选择这条线路".into());
+    }
+    let mut current = BASE.write().map_err(|_| "无法更新线路")?;
+    if current.as_str() != expected {
+        return Err("线路已变化，请重试".into());
+    }
+    *current = next.to_string();
+    drop(current);
+    crate::edge_crypto::clear_sessions();
+    crate::playback_log::record("line.guest_fallback", json!({"verified":true}));
+    Ok(())
+}
+
 pub const UA: &str =
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
@@ -151,6 +167,7 @@ fn build_client(host: &str, addrs: &[SocketAddr]) -> Result<reqwest::Client, Str
 
 const CLIENT_TTL: Duration = Duration::from_secs(30);
 type ClientCache = HashMap<String, (Instant, Arc<reqwest::Client>)>;
+static CLIENT_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static CLIENTS: Lazy<Mutex<ClientCache>> = Lazy::new(|| Mutex::new(HashMap::new()));
 
 fn cached_client(cache: &ClientCache, key: &str, now: Instant) -> Option<Arc<reqwest::Client>> {
@@ -167,7 +184,8 @@ pub(crate) async fn client_for(raw: &str) -> Result<(url::Url, Arc<reqwest::Clie
     let target = network_policy::parse_target_with_mode(raw, strict)?;
     let host = target.host_str().ok_or("目标缺少主机名")?;
     let port = target.port_or_known_default().ok_or("目标端口无效")?;
-    let key = format!("{strict}:{host}:{port}");
+    let epoch = CLIENT_EPOCH.load(std::sync::atomic::Ordering::Acquire);
+    let key = format!("{epoch}:{strict}:{host}:{port}");
     {
         let cache = CLIENTS.lock().map_err(|_| "HTTP 客户端锁失败")?;
         if let Some(http) = cached_client(&cache, &key, Instant::now()) {
@@ -182,6 +200,9 @@ pub(crate) async fn client_for(raw: &str) -> Result<(url::Url, Arc<reqwest::Clie
     let http = Arc::new(build_client(host, &addrs)?);
     let now = Instant::now();
     let mut cache = CLIENTS.lock().map_err(|_| "HTTP 客户端锁失败")?;
+    if CLIENT_EPOCH.load(std::sync::atomic::Ordering::Acquire) != epoch {
+        return Err("网络连接已更新，请重试".into());
+    }
     // 同时到达的请求可能已完成解析；不延长已有结果的有效期。
     let http = cached_client(&cache, &key, now).unwrap_or(http);
     if !cache.get(&key).is_some_and(|(expires, _)| now < *expires) {
@@ -196,6 +217,7 @@ pub(crate) async fn client_for(raw: &str) -> Result<(url::Url, Arc<reqwest::Clie
 
 pub fn refresh_client() {
     if let Ok(mut cache) = CLIENTS.lock() {
+        CLIENT_EPOCH.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         cache.clear();
     }
     crate::edge_crypto::clear_sessions();
@@ -275,10 +297,10 @@ static LAST_HEAL: Lazy<std::sync::Mutex<Option<Instant>>> =
 /// 请求失败后按需重建客户端：代理隧道错误、连接被拒 / 超时都算「网络环境可能变了」。
 /// 3 秒内只重建一次，批量探测不会反复重建。
 pub fn heal_client(reason: &str) {
-    let connectish = reason.contains("Connect")
-        || reason.contains("timed out")
-        || reason.contains("refused")
-        || reason.contains("dns");
+    let lower = reason.to_ascii_lowercase();
+    let connectish = lower.contains("connect")
+        || lower.contains("timed out") || lower.contains("timeout") || reason.contains("超时")
+        || lower.contains("refused") || lower.contains("dns");
     if !is_proxy_error(reason) && !connectish {
         return;
     }
@@ -379,8 +401,16 @@ pub async fn diagnose() -> Value {
     })
 }
 
+pub(crate) fn certificate_error(error: &str) -> bool {
+    let text = error.to_ascii_lowercase();
+    !text.starts_with("http ") && (text.contains("invalid peer certificate")
+        || text.contains("certificate verify failed")
+        || text.contains("certificate has expired")
+        || text.contains("invalid certificate"))
+}
+
 fn retryable_error(error: &str) -> bool {
-    if error == "401" {
+    if error == "401" || certificate_error(error) {
         return false;
     }
     if let Some(status) = error
@@ -475,7 +505,7 @@ pub async fn edge(
     token: Option<&str>,
 ) -> Result<Value, String> {
     let cur = normalize_base(origin).ok_or("业务请求必须使用安全 HTTPS 线路")?;
-    if network_policy::strict_security()
+    if (network_policy::strict_security() || crate::home::guest_only(&cur))
         && (token.is_some()
             || matches!(
                 path,
@@ -698,6 +728,7 @@ mod tests {
         for error in [
             "HTTP 404 Not Found: <html>nginx</html>",
             "HTTP 403 Forbidden",
+            "error sending request ← client error (Connect) ← invalid peer certificate: Other(OtherError)",
             "401",
             "禁止访问内网",
             "重定向次数超过限制",
