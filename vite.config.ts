@@ -23,6 +23,12 @@ export default defineConfig({
     watch: { ignored: ["**/src-tauri/**"] },
   },
   envPrefix: ["VITE_", "TAURI_ENV_*"],
+  resolve: {
+    alias: {
+      // hls.light 保留了 AES-128 解密、MSE/MMS 与重试恢复等全部核心能力，去掉用不到的字幕/DRM/插播模块，体积减少约 35%
+      "hls.js": "hls.js/dist/hls.light.mjs",
+    },
+  },
   build: {
     target: "es2021",
     minify: "esbuild",

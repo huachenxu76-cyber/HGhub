@@ -391,16 +391,24 @@ export default function Feed({ videoIds, initialCards, startIndex = 0, title = "
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [kind, curId, curEp, playTry]);
 
-  /* 当前视频起播稳定后，后台静默预热下一条视频的播放地址 + HLS 清单与首片 */
+  /* 当前视频起播稳定后，后台静默预热「下一集」与「下一部」的播放地址 + HLS 首片 */
   useEffect(() => {
     if (!active || kind !== "video" || !playUrl || waiting) return undefined;
+    const nextEp = episodes.find((e) => e.ep_num === curEp + 1)?.ep_num;
     const nextId = videoIds[index + 1];
-    if (!nextId) return undefined;
-    const timer = window.setTimeout(() => {
-      void api.prefetchPlay(nextId, 1);
-    }, 600);
-    return () => window.clearTimeout(timer);
-  }, [active, kind, playUrl, waiting, index, videoIds]);
+    const timers: number[] = [];
+    if (nextEp && curId) {
+      timers.push(window.setTimeout(() => {
+        void api.prefetchPlay(curId, nextEp);
+      }, 600));
+    }
+    if (nextId) {
+      timers.push(window.setTimeout(() => {
+        void api.prefetchPlay(nextId, 1);
+      }, nextEp ? 1100 : 600));
+    }
+    return () => { timers.forEach((t) => window.clearTimeout(t)); };
+  }, [active, kind, playUrl, waiting, curId, curEp, episodes, index, videoIds]);
 
   /* 切换条目/集数时重置播放与缩放状态 */
   useEffect(() => {

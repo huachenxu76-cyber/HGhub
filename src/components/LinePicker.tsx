@@ -69,7 +69,7 @@ export default function LinePicker({ open, onClose }: { open: boolean; onClose: 
   }, [open]);
 
   const probe = async (list: LineItem[], key: string) => {
-    if (!list.length) return;
+    if (!list.length) return [];
     setProbing(key);
     try {
       const res = await api.lineProbe(list.map((x) => x.url));
@@ -78,8 +78,10 @@ export default function LinePicker({ open, onClose }: { open: boolean; onClose: 
         for (const r of res) next[r.url] = r;
         return next;
       });
+      return res;
     } catch (e) {
       toast((e as Error).message || "检测失败", "info");
+      return [];
     } finally {
       setProbing("");
     }
@@ -103,6 +105,33 @@ export default function LinePicker({ open, onClose }: { open: boolean; onClose: 
   const fixed = state?.fixed || [];
   const busyAll = !!probing || !!switching;
 
+  const sortedMirrors = [...(mirrors || [])].sort((a, b) => {
+    const pa = probes[a.url];
+    const pb = probes[b.url];
+    const rank = (p?: LineProbe) => (p ? (p.ok ? 0 : 2) : 1);
+    const ra = rank(pa);
+    const rb = rank(pb);
+    if (ra !== rb) return ra - rb;
+    if (pa?.ok && pb?.ok) return pa.ms - pb.ms;
+    return 0;
+  });
+
+  const pickFastest = async () => {
+    const all = [...fixed, ...(mirrors || [])];
+    if (!all.length || busyAll) return;
+    const res = await probe(all, "fastest");
+    const best = res.filter((r) => r.ok).sort((a, b) => a.ms - b.ms)[0];
+    if (!best) {
+      toast("未测到可用线路，请检查代理或网络", "info");
+      return;
+    }
+    if (best.url === state?.base) {
+      toast(`当前线路已是测得最快（${best.ms}ms）`, "ok");
+      return;
+    }
+    await pick(best.url);
+  };
+
   const body = (
     <div className="flex flex-col min-h-0" style={{ maxHeight: isMobile ? "74vh" : "min(72vh, 620px)" }}>
       <div className="shrink-0 flex items-center gap-2 px-4 pt-3 pb-2">
@@ -111,6 +140,10 @@ export default function LinePicker({ open, onClose }: { open: boolean; onClose: 
           <div className="text-[14px] font-bold text-on leading-tight">线路</div>
           <div className="text-[10.5px] text-mut mt-0.5 truncate">当前：{state ? hostOf(state.base) : "读取中…"}</div>
         </div>
+        <button onClick={() => { void pickFastest(); }} disabled={busyAll || (!fixed.length && !mirrors?.length)}
+          className="h-7 px-2.5 rounded-(--r-ctl) bg-primary text-on-primary text-[11px] font-semibold pressable disabled:opacity-50">
+          {probing === "fastest" ? "测速中…" : "一键选最快"}
+        </button>
         <button onClick={onClose} aria-label="关闭" className="w-8 h-8 rounded-full bg-s3/80 flex items-center justify-center text-mut pressable"><IClose size={16} /></button>
       </div>
 
@@ -118,7 +151,7 @@ export default function LinePicker({ open, onClose }: { open: boolean; onClose: 
         <div className="flex items-center gap-2 px-1 mt-1 mb-1.5">
           <span className="text-[10.5px] font-semibold text-dim tracking-wide">固定线路</span>
           <span className="text-[10px] text-dim">需代理 / 非大陆网络</span>
-          <button onClick={() => probe(fixed, "fixed")} disabled={busyAll || !fixed.length}
+          <button onClick={() => { void probe(fixed, "fixed"); }} disabled={busyAll || !fixed.length}
             className="ml-auto text-[10.5px] text-primary pressable disabled:opacity-50">
             {probing === "fixed" ? "检测中…" : "全部检测"}
           </button>
@@ -126,7 +159,7 @@ export default function LinePicker({ open, onClose }: { open: boolean; onClose: 
         <div className="rounded-(--r-md) bg-s2 divide-y divide-s3 overflow-hidden">
           {fixed.map((it) => (
             <Row key={it.url} item={it} current={state?.base === it.url} probe={probes[it.url]}
-              busy={probing === it.url} disabled={busyAll} onPick={pick} onProbe={(u) => probe([{ url: u }], u)} />
+              busy={probing === it.url} disabled={busyAll} onPick={pick} onProbe={(u) => { void probe([{ url: u }], u); }} />
           ))}
           {!fixed.length && <div className="px-3.5 py-3 text-[11px] text-mut">读取中…</div>}
         </div>
@@ -144,20 +177,20 @@ export default function LinePicker({ open, onClose }: { open: boolean; onClose: 
           {!loadingMirrors && mirrorErr && (
             <div className="px-3.5 py-3">
               <div className="text-[11.5px] text-danger">镜像线路获取失败</div>
-              <div className="text-[10.5px] text-mut mt-1 break-all">{mirrorErr}</div>
+              <div className="text-[10px] text-mut mt-1 break-all">{mirrorErr}</div>
             </div>
           )}
           {!loadingMirrors && !mirrorErr && mirrors?.length === 0 && (
             <div className="px-3.5 py-3 text-[11px] text-mut">地址发布页里没有可用的镜像地址</div>
           )}
-          {!loadingMirrors && (mirrors || []).map((it) => (
+          {!loadingMirrors && sortedMirrors.map((it) => (
             <Row key={it.url} item={it} current={state?.base === it.url} probe={probes[it.url]}
-              busy={probing === it.url} disabled={busyAll} onPick={pick} onProbe={(u) => probe([{ url: u }], u)} />
+              busy={probing === it.url} disabled={busyAll} onPick={pick} onProbe={(u) => { void probe([{ url: u }], u); }} />
           ))}
         </div>
         {!loadingMirrors && !!mirrors?.length && (
           <div className="flex justify-end px-1 mt-2">
-            <button onClick={() => probe(mirrors, "mirrors")} disabled={busyAll}
+            <button onClick={() => { void probe(mirrors, "mirrors"); }} disabled={busyAll}
               className="text-[10.5px] text-primary pressable disabled:opacity-50">
               {probing === "mirrors" ? "检测中…" : `全部检测（${mirrors.length}）`}
             </button>
@@ -165,7 +198,7 @@ export default function LinePicker({ open, onClose }: { open: boolean; onClose: 
         )}
 
         <div className="text-[10px] text-dim leading-relaxed px-1 mt-4">
-          切换后立即生效，请求链路与数据模型不变。不做自动检测 / 自动切换，只有点「检测」时才探测一次。
+          切换后立即生效，请求链路与数据模型不变。不做自动检测 / 自动切换，只有点「检测」或「一键选最快」时才探测，测速后可用线路会按延迟从低到高排序。
         </div>
       </div>
     </div>

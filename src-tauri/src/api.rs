@@ -21,6 +21,8 @@ const FEED_CACHE_TTL: Duration = Duration::from_secs(25);
 const FEED_CACHE_MAX: usize = 8;
 const DETAIL_CACHE_TTL: Duration = Duration::from_secs(300);
 const DETAIL_CACHE_MAX: usize = 120;
+const POST_CACHE_TTL: Duration = Duration::from_secs(300);
+const POST_CACHE_MAX: usize = 48;
 const PUBLIC_CACHE_TTL: Duration = Duration::from_secs(60);
 const PUBLIC_CACHE_MAX: usize = 48;
 
@@ -35,6 +37,10 @@ static FEED_LOCKS: Lazy<Mutex<HashMap<FeedKey, Arc<tokio::sync::Mutex<()>>>>> =
 static DETAIL_CACHE: Lazy<Mutex<HashMap<DetailKey, (Instant, Value)>>> =
     Lazy::new(|| Mutex::new(HashMap::new()));
 static DETAIL_LOCKS: Lazy<Mutex<HashMap<DetailKey, Arc<tokio::sync::Mutex<()>>>>> =
+    Lazy::new(|| Mutex::new(HashMap::new()));
+static POST_CACHE: Lazy<Mutex<HashMap<DetailKey, (Instant, Value)>>> =
+    Lazy::new(|| Mutex::new(HashMap::new()));
+static POST_LOCKS: Lazy<Mutex<HashMap<DetailKey, Arc<tokio::sync::Mutex<()>>>>> =
     Lazy::new(|| Mutex::new(HashMap::new()));
 static PUBLIC_CACHE: Lazy<Mutex<HashMap<PublicKey, (Instant, Value)>>> =
     Lazy::new(|| Mutex::new(HashMap::new()));
@@ -60,6 +66,9 @@ pub fn clear_api_caches() {
         g.clear();
     }
     if let Ok(mut g) = DETAIL_CACHE.lock() {
+        g.clear();
+    }
+    if let Ok(mut g) = POST_CACHE.lock() {
         g.clear();
     }
     if let Ok(mut g) = PUBLIC_CACHE.lock() {
@@ -147,13 +156,6 @@ impl Api {
         let origin = base();
         let token = self.session.token(&origin);
         edge(&origin, "GET", path, None, token.as_deref()).await
-    }
-
-    /// POST（游客也可调用，有登录态时带上 token）：新播放接口需要。
-    async fn post(&self, path: &str, body: Option<Value>) -> Result<Value, String> {
-        let origin = base();
-        let token = self.session.token(&origin);
-        edge(&origin, "POST", path, body, token.as_deref()).await
     }
 
     async fn authed(&self, method: &str, path: &str, body: Option<Value>) -> Result<Value, String> {
@@ -732,22 +734,52 @@ fn fill_post_playback_url(post: &mut Value, playback: &Value) {
     }
 }
 
-#[tauri::command]
-pub async fn api_post(state: State<'_, Api>, id: i64) -> Result<Value, String> {
-    let mut post = state.get(&format!("/api/posts/{id}")).await?;
-    if post
+async fn fetch_post_cached(
+    origin: &str,
+    token: Option<&str>,
+    id: i64,
+) -> Result<Value, String> {
+    let key: DetailKey = (origin.to_string(), id);
+    if let Some(hit) = ttl_get(&POST_CACHE, &key) {
+        return Ok(hit);
+    }
+    let lock = lock_for(&POST_LOCKS, &key);
+    let _guard = lock.lock().await;
+    if let Some(hit) = ttl_get(&POST_CACHE, &key) {
+        return Ok(hit);
+    }
+    // 吃瓜详情与播放地址分属 Dynamic / Playback 两个加密域，并行拉取可把打开耗时直接减半
+    let detail_path = format!("/api/posts/{id}");
+    let play_path = format!("/api/posts/{id}/playback");
+    let (post_res, play_res) = tokio::join!(
+        edge(origin, "GET", &detail_path, None, token),
+        edge(origin, "POST", &play_path, Some(json!({})), token),
+    );
+    let mut post = post_res?;
+    if let Ok(playback) = play_res {
+        fill_post_playback_url(&mut post, &playback);
+    }
+    if let Some(url) = post
         .get("video_url")
         .and_then(Value::as_str)
-        .is_none_or(str::is_empty)
+        .filter(|s| !s.is_empty())
     {
-        if let Ok(playback) = state
-            .post(&format!("/api/posts/{id}/playback"), Some(json!({})))
-            .await
-        {
-            fill_post_playback_url(&mut post, &playback);
+        let lower = url.split('?').next().unwrap_or(url).to_ascii_lowercase();
+        if lower.ends_with(".m3u8") {
+            crate::media::prefetch_playlist(url.to_string());
         }
     }
+    if post.is_object() {
+        ttl_put(&POST_CACHE, key, post.clone(), POST_CACHE_TTL, POST_CACHE_MAX);
+    }
     Ok(post)
+}
+
+#[tauri::command]
+pub async fn api_post(state: State<'_, Api>, id: i64) -> Result<Value, String> {
+    let origin = base();
+    let token = state.session.token(&origin);
+    fetch_post_cached(&origin, token.as_deref(), id).await
 }
 
 /* ───────────────────────── 详情 / 播放 ───────────────────────── */

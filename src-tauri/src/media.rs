@@ -38,6 +38,10 @@ static SEG_CACHE: Lazy<Mutex<HashMap<String, (String, Arc<Vec<u8>>)>>> =
     Lazy::new(|| Mutex::new(HashMap::new()));
 static NEXT_SEG: Lazy<Mutex<HashMap<String, String>>> =
     Lazy::new(|| Mutex::new(HashMap::new()));
+static IMG_FETCH_SEM: Lazy<tokio::sync::Semaphore> =
+    Lazy::new(|| tokio::sync::Semaphore::new(4));
+static DISK_WRITE_COUNT: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
 
 type LockMap = Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>;
 static IMG_LOCKS: Lazy<LockMap> = Lazy::new(|| Mutex::new(HashMap::new()));
@@ -133,7 +137,14 @@ fn write_disk_image(key: &str, bytes: &[u8]) {
     if std::fs::write(&tmp, bytes).is_ok() {
         let _ = std::fs::rename(&tmp, &path);
     }
-    // 超限时清理最旧的一批磁盘封面
+    // 每写入 32 张再扫描一次目录清理最旧封面，避免每下 1 张图都触发几百次 stat()
+    if DISK_WRITE_COUNT
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        % 32
+        != 31
+    {
+        return;
+    }
     if let Some(dir) = path.parent() {
         if let Ok(entries) = std::fs::read_dir(dir) {
             let mut files: Vec<(std::time::SystemTime, PathBuf)> = entries
@@ -223,7 +234,7 @@ fn image_kind(buf: &[u8]) -> Option<&'static str> {
     None
 }
 
-/// 取封面：先过目标策略校验，再查内存/磁盘缓存与并发去重，未命中则下载并按需解密。
+/// 取封面：先过目标策略校验，再查内存/磁盘缓存与并发去重，未命中则限流下载并按需解密。
 pub async fn load_image(url: &str) -> Result<(String, Arc<Vec<u8>>), String> {
     crate::network_policy::parse_target(url)?;
     let key = image_cache_key(url);
@@ -244,7 +255,15 @@ pub async fn load_image(url: &str) -> Result<(String, Arc<Vec<u8>>), String> {
         cache_put(&IMG_CACHE, key, arc.clone(), IMG_CACHE_MAX);
         return Ok((kind, arc));
     }
-    let (_, bytes) = fetch_bytes(url).await?;
+    // 限制同时出站下载封面数为 4，防止分类页瞬间并发几十张图打满移动网络/VPN 通道并拖慢视频首帧
+    let bytes = {
+        let _permit = IMG_FETCH_SEM
+            .acquire()
+            .await
+            .map_err(|_| "封面下载通道已关闭".to_string())?;
+        let (_, b) = fetch_bytes(url).await?;
+        b
+    };
     let plain = if image_kind(&bytes).is_some() {
         bytes
     } else {

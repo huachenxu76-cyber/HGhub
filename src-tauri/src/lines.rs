@@ -17,7 +17,7 @@ const PUBLISH_PAGE: &str = "https://huangguoai.pages.dev/";
 /// 镜像列表上限（子域 × 域名是笛卡尔积，界面只展示这么多）
 const MIRROR_MAX: usize = 60;
 /// 单条线路探测超时
-const PROBE_TIMEOUT: Duration = Duration::from_secs(8);
+const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub fn fixed() -> Value {
     json!(FIXED
@@ -80,10 +80,10 @@ pub async fn mirrors() -> Result<Value, String> {
     Ok(json!({ "source": PUBLISH_PAGE, "script": js_url, "items": items }))
 }
 
-/// 可达性探测（并发 6 条一组）。只报结果，不做自动切换。
+/// 可达性探测（并发 12 条一组）。只报结果，不做自动切换。
 pub async fn probe(urls: Vec<String>) -> Value {
     let mut out: Vec<Value> = Vec::new();
-    for chunk in urls.chunks(6) {
+    for chunk in urls.chunks(12) {
         let mut handles = Vec::new();
         for u in chunk {
             let u = u.clone();

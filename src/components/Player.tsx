@@ -89,6 +89,7 @@ export default function Player({
         fragLoadingTimeOut: 25000,
         fragLoadingMaxRetry: 6,
         fragLoadingRetryDelay: 400,
+        startFragPrefetch: true,
       });
       hlsRef.current = hls;
       observeHls(hls, trace);
