@@ -67,7 +67,7 @@ function StackPage({ page, onBack, wide, top, bottomInset }: {
 }) {
   if (page.kind === "feed") {
     return (
-      <Feed videoIds={page.videoIds} startIndex={page.index} title={page.title} kind={page.feedKind || "video"}
+      <Feed videoIds={page.videoIds} initialCards={page.initialCards} startIndex={page.index} title={page.title} kind={page.feedKind || "video"}
         startEp={page.startEp} startTime={page.startTime}
         mode="context" active={top} bottomInset={bottomInset} onBack={onBack} />
     );
@@ -87,6 +87,11 @@ function AppBody() {
   const mainRef = useRef<HTMLDivElement>(null);
   const [wide, setWide] = useState(!isMobile);
   const [collapsed, setCollapsed] = useState(false);
+  const [visited, setVisited] = useState<Record<Tab, boolean>>({ home: true, search: false, category: false, profile: false });
+
+  useEffect(() => {
+    setVisited((prev) => (prev[tab] ? prev : { ...prev, [tab]: true }));
+  }, [tab]);
 
   useLayoutEffect(() => {
     const el = mainRef.current;
@@ -129,9 +134,9 @@ function AppBody() {
       {!isMobile && <DesktopRail collapsed={collapsed} />}
       <div ref={mainRef} className="relative flex-1 min-w-0 overflow-hidden win-main">
         <div className={vis("home")}><Home active={pageActive && tab === "home"} bottomInset={bottomInset} /></div>
-        <div className={vis("search")}><Search active={pageActive && tab === "search"} wide={wide} /></div>
-        <div className={vis("category")}><Category wide={wide} active={pageActive && tab === "category"} /></div>
-        <div className={vis("profile")}><Profile wide={wide} /></div>
+        {visited.search && <div className={vis("search")}><Search active={pageActive && tab === "search"} wide={wide} /></div>}
+        {visited.category && <div className={vis("category")}><Category wide={wide} active={pageActive && tab === "category"} /></div>}
+        {visited.profile && <div className={vis("profile")}><Profile wide={wide} active={pageActive && tab === "profile"} /></div>}
 
         {stack.map((p, i) => (
           <div key={p.key} className="absolute inset-0 z-30 bg-bg a-page-in" style={{ boxShadow: "-18px 0 40px rgba(0,0,0,.5)" }}>
@@ -165,6 +170,11 @@ function ShellInner({ collapsed, theater }: { collapsed: boolean; theater: boole
   const { stack, pop, loginOpen, setLoginOpen, tab, setTab, platform } = useStore();
   const mainRef = useRef<HTMLDivElement>(null);
   const [wide, setWide] = useState(true);
+  const [visited, setVisited] = useState<Record<Tab, boolean>>({ home: true, search: false, category: false, profile: false });
+
+  useEffect(() => {
+    setVisited((prev) => (prev[tab] ? prev : { ...prev, [tab]: true }));
+  }, [tab]);
 
   useLayoutEffect(() => {
     const el = mainRef.current;
@@ -201,9 +211,9 @@ function ShellInner({ collapsed, theater }: { collapsed: boolean; theater: boole
       {!theater && <DesktopRail collapsed={collapsed} />}
       <div ref={mainRef} className={`relative flex-1 min-w-0 overflow-hidden win-main ${theater ? "is-theater-main" : ""}`}>
         <div className={vis("home")}><Home active={pageActive && tab === "home"} bottomInset={14} /></div>
-        <div className={vis("search")}><Search active={pageActive && tab === "search"} wide={wide} /></div>
-        <div className={vis("category")}><Category wide={wide} active={pageActive && tab === "category"} /></div>
-        <div className={vis("profile")}><Profile wide={wide} /></div>
+        {visited.search && <div className={vis("search")}><Search active={pageActive && tab === "search"} wide={wide} /></div>}
+        {visited.category && <div className={vis("category")}><Category wide={wide} active={pageActive && tab === "category"} /></div>}
+        {visited.profile && <div className={vis("profile")}><Profile wide={wide} active={pageActive && tab === "profile"} /></div>}
         {stack.map((p, i) => (
           <div key={p.key} className="absolute inset-0 z-30 bg-bg win-page-in" style={{ boxShadow: "-18px 0 40px rgba(0,0,0,.5)" }}>
             <StackPage page={p} onBack={pop} wide={wide} top={i === stack.length - 1} bottomInset={14} />

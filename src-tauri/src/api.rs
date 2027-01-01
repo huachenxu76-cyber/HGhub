@@ -2,9 +2,135 @@
 
 use crate::net::{base, edge};
 use crate::session::SessionStore;
+use once_cell::sync::Lazy;
 use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use tauri::State;
 use tauri_plugin_opener::OpenerExt;
+
+type PlayKey = (String, i64, u32);
+type FeedKey = (String, u32);
+type DetailKey = (String, i64);
+type PublicKey = (String, String);
+
+const PLAY_CACHE_TTL: Duration = Duration::from_secs(90);
+const PLAY_CACHE_MAX: usize = 48;
+const FEED_CACHE_TTL: Duration = Duration::from_secs(25);
+const FEED_CACHE_MAX: usize = 8;
+const DETAIL_CACHE_TTL: Duration = Duration::from_secs(300);
+const DETAIL_CACHE_MAX: usize = 120;
+const PUBLIC_CACHE_TTL: Duration = Duration::from_secs(60);
+const PUBLIC_CACHE_MAX: usize = 48;
+
+static PLAY_CACHE: Lazy<Mutex<HashMap<PlayKey, (Instant, Value)>>> =
+    Lazy::new(|| Mutex::new(HashMap::new()));
+static PLAY_LOCKS: Lazy<Mutex<HashMap<PlayKey, Arc<tokio::sync::Mutex<()>>>>> =
+    Lazy::new(|| Mutex::new(HashMap::new()));
+static FEED_CACHE: Lazy<Mutex<HashMap<FeedKey, (Instant, Value)>>> =
+    Lazy::new(|| Mutex::new(HashMap::new()));
+static FEED_LOCKS: Lazy<Mutex<HashMap<FeedKey, Arc<tokio::sync::Mutex<()>>>>> =
+    Lazy::new(|| Mutex::new(HashMap::new()));
+static DETAIL_CACHE: Lazy<Mutex<HashMap<DetailKey, (Instant, Value)>>> =
+    Lazy::new(|| Mutex::new(HashMap::new()));
+static DETAIL_LOCKS: Lazy<Mutex<HashMap<DetailKey, Arc<tokio::sync::Mutex<()>>>>> =
+    Lazy::new(|| Mutex::new(HashMap::new()));
+static PUBLIC_CACHE: Lazy<Mutex<HashMap<PublicKey, (Instant, Value)>>> =
+    Lazy::new(|| Mutex::new(HashMap::new()));
+static PUBLIC_LOCKS: Lazy<Mutex<HashMap<PublicKey, Arc<tokio::sync::Mutex<()>>>>> =
+    Lazy::new(|| Mutex::new(HashMap::new()));
+
+fn spawn_bg<F>(fut: F)
+where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        handle.spawn(fut);
+    } else {
+        tauri::async_runtime::spawn(fut);
+    }
+}
+
+pub fn clear_api_caches() {
+    if let Ok(mut g) = PLAY_CACHE.lock() {
+        g.clear();
+    }
+    if let Ok(mut g) = FEED_CACHE.lock() {
+        g.clear();
+    }
+    if let Ok(mut g) = DETAIL_CACHE.lock() {
+        g.clear();
+    }
+    if let Ok(mut g) = PUBLIC_CACHE.lock() {
+        g.clear();
+    }
+}
+
+fn lock_for<K: Eq + std::hash::Hash + Clone>(
+    map: &Mutex<HashMap<K, Arc<tokio::sync::Mutex<()>>>>,
+    key: &K,
+) -> Arc<tokio::sync::Mutex<()>> {
+    let mut locks = map.lock().unwrap();
+    if locks.len() >= 128 {
+        locks.retain(|_, v| Arc::strong_count(v) > 1);
+    }
+    locks
+        .entry(key.clone())
+        .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+        .clone()
+}
+
+fn ttl_get<K: Eq + std::hash::Hash>(
+    map: &Mutex<HashMap<K, (Instant, Value)>>,
+    key: &K,
+) -> Option<Value> {
+    let now = Instant::now();
+    let cache = map.lock().ok()?;
+    cache
+        .get(key)
+        .filter(|(expires, _)| now < *expires)
+        .map(|(_, v)| v.clone())
+}
+
+fn ttl_put<K: Eq + std::hash::Hash + Clone>(
+    map: &Mutex<HashMap<K, (Instant, Value)>>,
+    key: K,
+    val: Value,
+    ttl: Duration,
+    max: usize,
+) {
+    let now = Instant::now();
+    if let Ok(mut cache) = map.lock() {
+        cache.retain(|_, (expires, _)| now < *expires);
+        if cache.len() >= max {
+            if let Some(k) = cache.keys().next().cloned() {
+                cache.remove(&k);
+            }
+        }
+        cache.insert(key, (now + ttl, val));
+    }
+}
+
+/// 应用启动或切线时在后台抢跑预热：
+/// 1) 提前完成主线 DNS 解析与 HTTP/2 连接池构建；
+/// 2) 并行拉取首页第 1 页列表与 Playback/Dynamic 加密会话握手；
+/// 3) 列表返回后立刻在后台预取首两条封面与第 1 条视频的播放地址 + HLS 清单 + 首片。
+/// WebView 初始化完成后前端调 `api_feed` / `api_play` / `/img` / `/hls` / `/seg` 即可直接命中缓存。
+pub fn warm_startup(origin: String, token: Option<String>) {
+    let Some(cur) = crate::net::normalize_base(&origin) else {
+        return;
+    };
+    spawn_bg(async move {
+        let probe_url = format!("{cur}{}", crate::edge_crypto::EdgeScope::Public.endpoint_path());
+        let _ = crate::net::client_for(&probe_url).await;
+        let _ = tokio::join!(
+            fetch_feed_page1(&cur, token.as_deref(), 10),
+            crate::edge_crypto::ensure_session(&cur, crate::edge_crypto::EdgeScope::Playback),
+            crate::edge_crypto::ensure_session(&cur, crate::edge_crypto::EdgeScope::Dynamic),
+        );
+    });
+}
 
 pub struct Api {
     pub session: SessionStore,
@@ -73,6 +199,8 @@ pub async fn line_set(state: State<'_, Api>, url: String) -> Result<String, Stri
     let next = crate::net::set_base(&url)?;
     if previous != next {
         state.session.clear();
+        clear_api_caches();
+        warm_startup(next.clone(), None);
     }
     Ok(next)
 }
@@ -304,6 +432,7 @@ pub async fn app_boot(state: State<'_, Api>) -> Result<Value, String> {
 pub async fn security_set(strict: bool) -> Result<bool, String> {
     crate::network_policy::set_strict_security(strict)?;
     crate::net::refresh_client();
+    clear_api_caches();
     crate::playback_log::record(
         "security.mode_changed",
         json!({"strict": crate::network_policy::strict_security()}),
@@ -336,6 +465,7 @@ pub async fn api_login(
         return Err("登录期间线路已变化，请重新登录".into());
     }
     state.session.set(&origin, token, user.clone());
+    clear_api_caches();
     Ok(json!({ "user": user }))
 }
 
@@ -373,6 +503,7 @@ pub async fn api_register(
         return Err("注册期间线路已变化，请重新登录".into());
     }
     state.session.set(&origin, token, user.clone());
+    clear_api_caches();
     Ok(json!({ "user": user }))
 }
 
@@ -389,6 +520,7 @@ pub async fn api_logout(state: State<'_, Api>) -> Result<Value, String> {
     )
     .await;
     state.session.clear();
+    clear_api_caches();
     Ok(json!({ "ok": true }))
 }
 
@@ -408,11 +540,95 @@ pub async fn api_me(state: State<'_, Api>) -> Result<Value, String> {
 
 /* ───────────────────────── 列表 ───────────────────────── */
 
+fn trigger_first_screen_prefetch(origin: &str, token: Option<&str>, data: &Value) {
+    let Some(items) = data.get("items").and_then(Value::as_array) else {
+        return;
+    };
+    for item in items.iter().take(2) {
+        if let Some(c) = item.get("cover").and_then(Value::as_str) {
+            crate::media::prefetch_image(c.to_string());
+        }
+    }
+    if let Some(first_id) = items.first().and_then(|v| v.get("id")).and_then(Value::as_i64) {
+        let o = origin.to_string();
+        let t = token.map(str::to_owned);
+        spawn_bg(async move {
+            let _ = fetch_play_cached(&o, t.as_deref(), first_id, 1).await;
+        });
+    }
+}
+
+pub(crate) async fn fetch_feed_page1(
+    origin: &str,
+    token: Option<&str>,
+    size: u32,
+) -> Result<Value, String> {
+    let key: FeedKey = (origin.to_string(), size);
+    if let Some(hit) = ttl_get(&FEED_CACHE, &key) {
+        trigger_first_screen_prefetch(origin, token, &hit);
+        return Ok(hit);
+    }
+    let lock = lock_for(&FEED_LOCKS, &key);
+    let _guard = lock.lock().await;
+    if let Some(hit) = ttl_get(&FEED_CACHE, &key) {
+        trigger_first_screen_prefetch(origin, token, &hit);
+        return Ok(hit);
+    }
+    let data = edge(
+        origin,
+        "GET",
+        &format!("/api/videos?page=1&size={size}"),
+        None,
+        token,
+    )
+    .await?;
+    if data
+        .get("items")
+        .and_then(Value::as_array)
+        .is_some_and(|arr| !arr.is_empty())
+    {
+        ttl_put(&FEED_CACHE, key, data.clone(), FEED_CACHE_TTL, FEED_CACHE_MAX);
+        trigger_first_screen_prefetch(origin, token, &data);
+    }
+    Ok(data)
+}
+
+async fn fetch_public_cached(origin: &str, token: Option<&str>, path: &str) -> Result<Value, String> {
+    let key: PublicKey = (origin.to_string(), path.to_string());
+    if let Some(hit) = ttl_get(&PUBLIC_CACHE, &key) {
+        return Ok(hit);
+    }
+    let lock = lock_for(&PUBLIC_LOCKS, &key);
+    let _guard = lock.lock().await;
+    if let Some(hit) = ttl_get(&PUBLIC_CACHE, &key) {
+        return Ok(hit);
+    }
+    let data = edge(origin, "GET", path, None, token).await?;
+    if data
+        .get("items")
+        .and_then(Value::as_array)
+        .is_some_and(|arr| !arr.is_empty())
+    {
+        ttl_put(&PUBLIC_CACHE, key, data.clone(), PUBLIC_CACHE_TTL, PUBLIC_CACHE_MAX);
+    }
+    Ok(data)
+}
+
 #[tauri::command]
 pub async fn api_feed(state: State<'_, Api>, page: u32, size: u32) -> Result<Value, String> {
-    state
-        .get(&format!("/api/videos?page={page}&size={size}"))
-        .await
+    let origin = base();
+    let token = state.session.token(&origin);
+    if page == 1 {
+        return fetch_feed_page1(&origin, token.as_deref(), size).await;
+    }
+    edge(
+        &origin,
+        "GET",
+        &format!("/api/videos?page={page}&size={size}"),
+        None,
+        token.as_deref(),
+    )
+    .await
 }
 
 fn category_path(cate: &str, page: u32, size: u32) -> String {
@@ -436,7 +652,13 @@ pub async fn api_category(
     page: u32,
     size: u32,
 ) -> Result<Value, String> {
-    state.get(&category_path(&cate, page, size)).await
+    let origin = base();
+    let token = state.session.token(&origin);
+    let path = category_path(&cate, page, size);
+    if page == 1 {
+        return fetch_public_cached(&origin, token.as_deref(), &path).await;
+    }
+    edge(&origin, "GET", &path, None, token.as_deref()).await
 }
 
 #[tauri::command]
@@ -445,7 +667,9 @@ pub async fn api_rank(state: State<'_, Api>, kind: String) -> Result<Value, Stri
         "recommend" | "potential" => kind,
         _ => "hot".to_string(),
     };
-    state.get(&format!("/api/ranks/{kind}")).await
+    let origin = base();
+    let token = state.session.token(&origin);
+    fetch_public_cached(&origin, token.as_deref(), &format!("/api/ranks/{kind}")).await
 }
 
 #[tauri::command]
@@ -463,9 +687,13 @@ pub async fn api_search(
 
 #[tauri::command]
 pub async fn api_posts(state: State<'_, Api>, page: u32, size: u32) -> Result<Value, String> {
-    state
-        .get(&format!("/api/posts?page={page}&size={size}"))
-        .await
+    let origin = base();
+    let token = state.session.token(&origin);
+    let path = format!("/api/posts?page={page}&size={size}");
+    if page == 1 {
+        return fetch_public_cached(&origin, token.as_deref(), &path).await;
+    }
+    edge(&origin, "GET", &path, None, token.as_deref()).await
 }
 
 fn fill_post_playback_url(post: &mut Value, playback: &Value) {
@@ -524,9 +752,32 @@ pub async fn api_post(state: State<'_, Api>, id: i64) -> Result<Value, String> {
 
 /* ───────────────────────── 详情 / 播放 ───────────────────────── */
 
+pub(crate) async fn fetch_detail_cached(
+    origin: &str,
+    token: Option<&str>,
+    id: i64,
+) -> Result<Value, String> {
+    let key: DetailKey = (origin.to_string(), id);
+    if let Some(hit) = ttl_get(&DETAIL_CACHE, &key) {
+        return Ok(hit);
+    }
+    let lock = lock_for(&DETAIL_LOCKS, &key);
+    let _guard = lock.lock().await;
+    if let Some(hit) = ttl_get(&DETAIL_CACHE, &key) {
+        return Ok(hit);
+    }
+    let data = edge(origin, "GET", &format!("/api/videos/{id}"), None, token).await?;
+    if data.is_object() {
+        ttl_put(&DETAIL_CACHE, key, data.clone(), DETAIL_CACHE_TTL, DETAIL_CACHE_MAX);
+    }
+    Ok(data)
+}
+
 #[tauri::command]
 pub async fn api_video(state: State<'_, Api>, id: i64) -> Result<Value, String> {
-    state.get(&format!("/api/videos/{id}")).await
+    let origin = base();
+    let token = state.session.token(&origin);
+    fetch_detail_cached(&origin, token.as_deref(), id).await
 }
 
 /// 新版播放接口返回 `streams.{main,hevc,preview}`，旧接口的 `video_url` 现在恒为空串。
@@ -555,35 +806,85 @@ fn has_play_url(info: &Value) -> bool {
         .is_some_and(|s| !s.is_empty())
 }
 
+pub(crate) async fn fetch_play_cached(
+    origin: &str,
+    token: Option<&str>,
+    id: i64,
+    ep: u32,
+) -> Result<Value, String> {
+    let key: PlayKey = (origin.to_string(), id, ep);
+    if let Some(hit) = ttl_get(&PLAY_CACHE, &key) {
+        return Ok(hit);
+    }
+    let lock = lock_for(&PLAY_LOCKS, &key);
+    let _guard = lock.lock().await;
+    if let Some(hit) = ttl_get(&PLAY_CACHE, &key) {
+        return Ok(hit);
+    }
+
+    // 优先走新接口；失败或没有可用地址时再退回旧接口，两者都不行就返回新接口的结果/错误。
+    let primary = edge(
+        origin,
+        "POST",
+        &format!("/api/videos/{id}/episodes/{ep}/playback"),
+        Some(json!({})),
+        token,
+    )
+    .await
+    .map(|mut info| {
+        normalize_play_info(&mut info);
+        info
+    });
+    let resolved = if matches!(&primary, Ok(info) if has_play_url(info)) {
+        primary
+    } else {
+        match edge(
+            origin,
+            "GET",
+            &format!("/api/videos/{id}/play?ep={ep}&page_texts=0"),
+            None,
+            token,
+        )
+        .await
+        {
+            Ok(mut legacy) => {
+                normalize_play_info(&mut legacy);
+                if has_play_url(&legacy) || primary.is_err() {
+                    Ok(legacy)
+                } else {
+                    primary
+                }
+            }
+            Err(_) => primary,
+        }
+    };
+
+    if let Ok(info) = &resolved {
+        if let Some(url) = info.get("video_url").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+            // 拿到播放地址即在后台预取 m3u8 清单与首片分片，让 WebView 发起请求时直接命中缓存
+            crate::media::prefetch_playlist(url.to_string());
+            ttl_put(&PLAY_CACHE, key, info.clone(), PLAY_CACHE_TTL, PLAY_CACHE_MAX);
+        }
+    }
+    resolved
+}
+
 #[tauri::command]
 pub async fn api_play(state: State<'_, Api>, id: i64, ep: u32) -> Result<Value, String> {
-    // 优先走新接口；失败或没有可用地址时再退回旧接口，两者都不行就返回新接口的结果/错误。
-    let primary = state
-        .post(&format!("/api/videos/{id}/episodes/{ep}/playback"), Some(json!({})))
-        .await
-        .map(|mut info| {
-            normalize_play_info(&mut info);
-            info
-        });
-    if let Ok(info) = &primary {
-        if has_play_url(info) {
-            return primary;
-        }
-    }
-    match state
-        .get(&format!("/api/videos/{id}/play?ep={ep}&page_texts=0"))
-        .await
-    {
-        Ok(mut legacy) => {
-            normalize_play_info(&mut legacy);
-            if has_play_url(&legacy) || primary.is_err() {
-                Ok(legacy)
-            } else {
-                primary
-            }
-        }
-        Err(_) => primary,
-    }
+    let origin = base();
+    let token = state.session.token(&origin);
+    fetch_play_cached(&origin, token.as_deref(), id, ep).await
+}
+
+/// 后台静默预热指定视频的播放地址与 HLS 首片（用于短视频流预加载下一条）。
+#[tauri::command]
+pub async fn api_prefetch_play(state: State<'_, Api>, id: i64, ep: u32) -> Result<(), String> {
+    let origin = base();
+    let token = state.session.token(&origin);
+    spawn_bg(async move {
+        let _ = fetch_play_cached(&origin, token.as_deref(), id, ep).await;
+    });
+    Ok(())
 }
 
 /* ───────────────────────── 评论 / 互动 ───────────────────────── */
@@ -651,6 +952,7 @@ pub async fn api_follow(state: State<'_, Api>, uid: i64, on: bool) -> Result<Val
 #[tauri::command]
 pub async fn cache_clear() -> Result<(), String> {
     crate::media::clear_caches();
+    clear_api_caches();
     Ok(())
 }
 

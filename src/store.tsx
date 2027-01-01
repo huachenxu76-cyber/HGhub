@@ -2,7 +2,7 @@ import React, { createContext, useCallback, useContext, useEffect, useMemo, useR
 import { invoke } from "@tauri-apps/api/core";
 import { api, platform as envPlatform } from "./api";
 import { isStrictSecurity, setStrictSecurity as setHtmlStrictSecurity } from "./html";
-import type { User } from "./types";
+import type { User, VideoCard } from "./types";
 
 export type Platform = "android" | "ios" | "windows" | "macos" | "linux";
 export type Theme = "dark" | "light";
@@ -13,6 +13,7 @@ export type FeedContext = {
   kind: "feed";
   key: string;
   videoIds: number[];
+  initialCards?: VideoCard[];
   index: number;
   title: string;
   source: string;
@@ -31,7 +32,7 @@ export type Page =
   | { kind: "post"; key: string; id: number };
 
 export type PageInput =
-  | { kind: "feed"; videoIds: number[]; index: number; title: string; source?: string; feedKind?: "video" | "post"; startEp?: number; startTime?: number }
+  | { kind: "feed"; videoIds: number[]; initialCards?: VideoCard[]; index: number; title: string; source?: string; feedKind?: "video" | "post"; startEp?: number; startTime?: number }
   | { kind: "channel"; cate: string; name: string }
   | { kind: "ranks" }
   | { kind: "settings" }

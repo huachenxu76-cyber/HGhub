@@ -94,6 +94,8 @@ export const api = {
 
   video: (id: number) => call<Detail>("api_video", { id }),
   play: (id: number, ep: number) => call<PlayInfo>("api_play", { id, ep }),
+  prefetchPlay: (id: number, ep: number) =>
+    invoke<void>("api_prefetch_play", { id, ep }).catch(() => {}),
 
   comments: (id: number, ep: number, page = 1, size = 20) =>
     call<CommentPage>("api_comments", { id, ep, page, size }),

@@ -380,6 +380,19 @@ impl CryptoSession {
 type SessionKey = (String, EdgeScope);
 static SESSIONS: Lazy<Mutex<HashMap<SessionKey, Arc<CryptoSession>>>> =
     Lazy::new(|| Mutex::new(HashMap::new()));
+static SESSION_LOCKS: Lazy<Mutex<HashMap<SessionKey, Arc<tokio::sync::Mutex<()>>>>> =
+    Lazy::new(|| Mutex::new(HashMap::new()));
+
+fn session_lock_for(origin: &str, scope: EdgeScope) -> Arc<tokio::sync::Mutex<()>> {
+    let mut locks = SESSION_LOCKS.lock().unwrap();
+    if locks.len() >= 64 {
+        locks.retain(|_, v| Arc::strong_count(v) > 1);
+    }
+    locks
+        .entry((origin.to_string(), scope))
+        .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+        .clone()
+}
 
 pub fn clear_sessions() {
     if let Ok(mut map) = SESSIONS.lock() {
@@ -548,7 +561,17 @@ async fn get_or_open_session(origin: &str, scope: EdgeScope) -> Result<Arc<Crypt
     if let Some(existing) = get_cached_session(origin, scope) {
         return Ok(existing);
     }
+    let lock = session_lock_for(origin, scope);
+    let _guard = lock.lock().await;
+    if let Some(existing) = get_cached_session(origin, scope) {
+        return Ok(existing);
+    }
     open_session(origin, scope).await
+}
+
+/// 确保指定分域已完成加密会话握手（带 single-flight 去重），供启动预热复用。
+pub async fn ensure_session(origin: &str, scope: EdgeScope) -> Result<(), String> {
+    get_or_open_session(origin, scope).await.map(|_| ())
 }
 
 pub struct ScopedResponse {
@@ -985,8 +1008,10 @@ mod tests {
     #[tokio::test]
     #[ignore = "联网测试：端到端验证新版分域加密通道、封面解密、HLS代理与线路探测"]
     async fn live_full_chain() {
+        let t0 = Instant::now();
         let origin = crate::net::DEFAULT_BASE;
         // 1. 首页 feed (public)
+        let s = Instant::now();
         let feed = crate::net::edge(origin, "GET", "/api/videos?page=1&size=5", None, None)
             .await
             .expect("feed");
@@ -995,22 +1020,29 @@ mod tests {
         let first = &items[0];
         let vid = first["id"].as_i64().expect("video id");
         let cover = first["cover"].as_str().expect("cover url");
-        println!("feed ok: count={} first_id={vid}", items.len());
+        println!("[{:>4}ms] feed ok: count={} first_id={vid}", s.elapsed().as_millis(), items.len());
 
-        // 2. 加密封面下载并解密
+        // 2. 加密封面下载并解密（首次 + 缓存命中）
+        let s = Instant::now();
         let (kind, img_bytes) = crate::media::load_image(cover).await.expect("load_image");
         assert!(kind.starts_with("image/"));
         assert!(img_bytes.len() > 1000);
-        println!("cover ok: kind={kind} bytes={}", img_bytes.len());
+        let t_cold = s.elapsed().as_millis();
+        let s2 = Instant::now();
+        let (_, img_bytes2) = crate::media::load_image(cover).await.expect("load_image cached");
+        assert_eq!(img_bytes2.len(), img_bytes.len());
+        println!("[{:>4}ms / hit {}ms] cover ok: kind={kind} bytes={}", t_cold, s2.elapsed().as_millis(), img_bytes.len());
 
         // 3. 详情 (dynamic, 加密通道)
+        let s = Instant::now();
         let detail = crate::net::edge(origin, "GET", &format!("/api/videos/{vid}"), None, None)
             .await
             .expect("detail");
         assert!(detail.is_object(), "detail object");
-        println!("detail ok: id={vid}");
+        println!("[{:>4}ms] detail ok: id={vid}", s.elapsed().as_millis());
 
         // 4. 播放地址 (playback, 加密通道) + HLS 改写 + 分片
+        let s = Instant::now();
         let play = crate::net::edge(
             origin,
             "POST",
@@ -1020,14 +1052,17 @@ mod tests {
         )
         .await
         .expect("playback");
+        let t_play = s.elapsed().as_millis();
         let m3u8 = play["streams"]["main"].as_str().expect("streams.main");
         assert!(!m3u8.is_empty());
+        let s = Instant::now();
         let hls = crate::media::handle(
             "/hls",
             &format!("u={}", percent_encoding::utf8_percent_encode(m3u8, percent_encoding::NON_ALPHANUMERIC)),
             crate::media::LOCAL_ORIGIN,
         )
         .await;
+        let t_hls = s.elapsed().as_millis();
         assert_eq!(hls.status(), 200);
         let hls_txt = std::str::from_utf8(hls.body()).unwrap();
         assert!(hls_txt.contains("#EXTM3U"));
@@ -1036,12 +1071,15 @@ mod tests {
             .find(|l| !l.starts_with('#') && l.contains("/seg?u="))
             .expect("seg line");
         let seg_q = seg_line.split("?u=").nth(1).unwrap();
+        let s = Instant::now();
         let seg = crate::media::handle("/seg", &format!("u={seg_q}"), crate::media::LOCAL_ORIGIN).await;
+        let t_seg = s.elapsed().as_millis();
         assert_eq!(seg.status(), 200);
         assert!(seg.body().len() > 1000);
-        println!("playback+hls+seg ok: m3u8_len={} seg_len={}", hls_txt.len(), seg.body().len());
+        println!("[play={}ms hls={}ms seg={}ms] playback+hls+seg ok: m3u8_len={} seg_len={}", t_play, t_hls, t_seg, hls_txt.len(), seg.body().len());
 
         // 5. 全部分类频道 + 搜索 / 排行 / 帖子 / 帖子播放 / 评论
+        let s = Instant::now();
         for path in [
             "/api/videos/category/ai-duanju?page=1&size=8",
             "/api/videos/category/ai-manju?page=1&size=8",
@@ -1054,6 +1092,8 @@ mod tests {
             let ch_items = ch["items"].as_array().expect("channel items");
             assert!(!ch_items.is_empty(), "channel {path} should not be empty");
         }
+        println!("[{:>4}ms] 4 channels ok", s.elapsed().as_millis());
+        let s = Instant::now();
         let _search = crate::net::edge(origin, "GET", "/api/search?q=a&page=1&size=3", None, None)
             .await
             .expect("search");
@@ -1094,16 +1134,18 @@ mod tests {
         )
         .await
         .expect("comments");
-        println!("channels(4)/ranks(3)/search/posts+playback/comments ok");
+        println!("[{:>4}ms] ranks(3)/search/posts+playback/comments ok", s.elapsed().as_millis());
 
         // 6. user 分域加密握手 + 调用验真（未登录应返回 401，证明握手与加解密成功）
+        let s = Instant::now();
         let me_err = crate::net::edge(origin, "GET", "/api/account/me", None, None)
             .await
             .expect_err("unauthenticated /api/account/me should return 401");
         assert_eq!(me_err, "401", "unexpected /api/account/me error: {me_err}");
-        println!("user scope crypto handshake+call ok (got expected 401)");
+        println!("[{:>4}ms] user scope crypto handshake+call ok (got expected 401)", s.elapsed().as_millis());
 
         // 7. 线路镜像与探测
+        let s = Instant::now();
         let mirrors = crate::lines::mirrors().await.expect("mirrors");
         let m_items = mirrors["items"].as_array().expect("mirror items");
         assert!(!m_items.is_empty());
@@ -1115,6 +1157,111 @@ mod tests {
         let arr = probed.as_array().expect("probe array");
         assert_eq!(arr[0]["ok"], true, "default line should probe ok: {probed}");
         assert_eq!(arr[1]["ok"], false, "landing-only .ai should probe false: {probed}");
-        println!("mirrors({}) & probe ok: {probed}", m_items.len());
+        println!("[{:>4}ms] mirrors({}) & probe ok | TOTAL={}ms", s.elapsed().as_millis(), m_items.len(), t0.elapsed().as_millis());
+    }
+
+    #[tokio::test]
+    #[ignore = "联网基准测试：对比冷启动串行链路与 warm_startup 并行抢跑首帧耗时"]
+    async fn live_startup_pipeline() {
+        let origin = crate::net::DEFAULT_BASE;
+        // 1) 无抢跑冷启动基线（清空全部连接池、会话与缓存）
+        crate::net::refresh_client();
+        crate::media::clear_caches();
+        crate::api::clear_api_caches();
+        let t_base = Instant::now();
+        let feed = crate::net::edge(origin, "GET", "/api/videos?page=1&size=10", None, None)
+            .await
+            .expect("base feed");
+        let first = &feed["items"].as_array().expect("items")[0];
+        let vid = first["id"].as_i64().expect("id");
+        let cover_url = first["cover"].as_str().expect("cover");
+        let t_base_feed = t_base.elapsed().as_millis();
+        let (_, _) = crate::media::load_image(cover_url).await.expect("base cover");
+        let t_base_cover = t_base.elapsed().as_millis();
+        let play = crate::net::edge(
+            origin,
+            "POST",
+            &format!("/api/videos/{vid}/episodes/1/playback"),
+            Some(json!({})),
+            None,
+        )
+        .await
+        .expect("base play");
+        let m3u8 = play["streams"]["main"].as_str().expect("m3u8");
+        let hls = crate::media::handle(
+            "/hls",
+            &format!("u={}", percent_encoding::utf8_percent_encode(m3u8, percent_encoding::NON_ALPHANUMERIC)),
+            crate::media::LOCAL_ORIGIN,
+        )
+        .await;
+        assert_eq!(hls.status(), 200);
+        let seg_line = std::str::from_utf8(hls.body())
+            .unwrap()
+            .lines()
+            .find(|l| !l.starts_with('#') && l.contains("/seg?u="))
+            .expect("seg line");
+        let seg_q = seg_line.split("?u=").nth(1).unwrap();
+        let seg = crate::media::handle("/seg", &format!("u={seg_q}"), crate::media::LOCAL_ORIGIN).await;
+        assert_eq!(seg.status(), 200);
+        let t_base_first_seg = t_base.elapsed().as_millis();
+        println!(
+            "BASELINE (no boot warmup): feed={}ms | cover={}ms | first_seg_ready={}ms",
+            t_base_feed, t_base_cover, t_base_first_seg
+        );
+
+        // 2) 开启 warm_startup（模拟 Android WebView 700ms 初始化与前端调用重叠）
+        crate::net::refresh_client();
+        crate::media::clear_caches();
+        crate::api::clear_api_caches();
+        crate::api::warm_startup(origin.to_string(), None);
+        tokio::time::sleep(Duration::from_millis(700)).await;
+
+        let t_ui = Instant::now();
+        let feed2 = crate::api::fetch_feed_page1(origin, None, 10)
+            .await
+            .expect("warm feed");
+        let t_ui_feed = t_ui.elapsed().as_millis();
+        let first2 = &feed2["items"].as_array().expect("items2")[0];
+        let vid2 = first2["id"].as_i64().expect("id2");
+        let cover_url2 = first2["cover"].as_str().expect("cover2");
+
+        let (cover_res, play_res, detail_res) = tokio::join!(
+            crate::media::load_image(cover_url2),
+            crate::api::fetch_play_cached(origin, None, vid2, 1),
+            crate::api::fetch_detail_cached(origin, None, vid2),
+        );
+        let _ = cover_res.expect("warm cover");
+        let play2 = play_res.expect("warm play");
+        let _ = detail_res.expect("warm detail");
+        let t_ui_play = t_ui.elapsed().as_millis();
+
+        let m3u8_2 = play2["video_url"].as_str().expect("m3u8_2");
+        let hls2 = crate::media::handle(
+            "/hls",
+            &format!("u={}", percent_encoding::utf8_percent_encode(m3u8_2, percent_encoding::NON_ALPHANUMERIC)),
+            crate::media::LOCAL_ORIGIN,
+        )
+        .await;
+        assert_eq!(hls2.status(), 200);
+        let t_ui_hls = t_ui.elapsed().as_millis();
+        let seg_line2 = std::str::from_utf8(hls2.body())
+            .unwrap()
+            .lines()
+            .find(|l| !l.starts_with('#') && l.contains("/seg?u="))
+            .expect("seg line 2");
+        let seg_q2 = seg_line2.split("?u=").nth(1).unwrap();
+        let seg2 = crate::media::handle("/seg", &format!("u={seg_q2}"), crate::media::LOCAL_ORIGIN).await;
+        assert_eq!(seg2.status(), 200);
+        let t_ui_first_seg = t_ui.elapsed().as_millis();
+
+        // 二次访问详情缓存命中验证
+        let t_revisit = Instant::now();
+        let _ = crate::api::fetch_detail_cached(origin, None, vid2).await.expect("detail hit");
+        let t_detail_hit = t_revisit.elapsed().as_millis();
+
+        println!(
+            "OPTIMIZED (after 700ms WebView boot): ui_feed={}ms | ui_cover+play+detail={}ms | ui_hls={}ms | ui_first_seg_ready={}ms | detail_revisit={}ms",
+            t_ui_feed, t_ui_play, t_ui_hls, t_ui_first_seg, t_detail_hit
+        );
     }
 }

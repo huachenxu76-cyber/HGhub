@@ -131,11 +131,18 @@ fn build_client(host: &str, addrs: &[SocketAddr]) -> Result<reqwest::Client, Str
         .user_agent(UA)
         .timeout(Duration::from_secs(20))
         .connect_timeout(Duration::from_secs(10))
+        .tcp_nodelay(true)
         .redirect(reqwest::redirect::Policy::none())
         .referer(false)
         .gzip(true)
         .brotli(true)
-        .pool_idle_timeout(Duration::from_secs(60));
+        .pool_max_idle_per_host(16)
+        .pool_idle_timeout(Duration::from_secs(120))
+        .http2_initial_stream_window_size(Some(2 * 1024 * 1024))
+        .http2_initial_connection_window_size(Some(4 * 1024 * 1024))
+        .http2_keep_alive_interval(Some(Duration::from_secs(20)))
+        .http2_keep_alive_timeout(Duration::from_secs(10))
+        .http2_keep_alive_while_idle(true);
     if !addrs.is_empty() {
         builder = builder.resolve_to_addrs(host, addrs);
     }
@@ -149,9 +156,22 @@ fn build_client(host: &str, addrs: &[SocketAddr]) -> Result<reqwest::Client, Str
         .map_err(|_| "无法创建 HTTP 客户端".to_string())
 }
 
-const CLIENT_TTL: Duration = Duration::from_secs(30);
+const CLIENT_TTL: Duration = Duration::from_secs(300);
 type ClientCache = HashMap<String, (Instant, Arc<reqwest::Client>)>;
 static CLIENTS: Lazy<Mutex<ClientCache>> = Lazy::new(|| Mutex::new(HashMap::new()));
+static CLIENT_LOCKS: Lazy<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> =
+    Lazy::new(|| Mutex::new(HashMap::new()));
+
+fn client_lock_for(key: &str) -> Arc<tokio::sync::Mutex<()>> {
+    let mut locks = CLIENT_LOCKS.lock().unwrap();
+    if locks.len() >= 128 {
+        locks.retain(|_, v| Arc::strong_count(v) > 1);
+    }
+    locks
+        .entry(key.to_string())
+        .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+        .clone()
+}
 
 fn cached_client(cache: &ClientCache, key: &str, now: Instant) -> Option<Arc<reqwest::Client>> {
     cache
@@ -161,13 +181,21 @@ fn cached_client(cache: &ClientCache, key: &str, now: Instant) -> Option<Arc<req
 }
 
 /// 缓存按模式、主机和端口隔离；有效期内仅复用已经检查并固定地址的客户端。
-/// 到期后重新检查全部 DNS 答案，不使用旧连接绕过新的目标检查。
+/// 同主机并发未命中时通过 single-flight 锁合并 DNS 解析与 TLS 客户端构建，避免重复建池。
 pub(crate) async fn client_for(raw: &str) -> Result<(url::Url, Arc<reqwest::Client>), String> {
     let strict = network_policy::strict_security();
     let target = network_policy::parse_target_with_mode(raw, strict)?;
     let host = target.host_str().ok_or("目标缺少主机名")?;
     let port = target.port_or_known_default().ok_or("目标端口无效")?;
     let key = format!("{strict}:{host}:{port}");
+    {
+        let cache = CLIENTS.lock().map_err(|_| "HTTP 客户端锁失败")?;
+        if let Some(http) = cached_client(&cache, &key, Instant::now()) {
+            return Ok((target, http));
+        }
+    }
+    let lock = client_lock_for(&key);
+    let _guard = lock.lock().await;
     {
         let cache = CLIENTS.lock().map_err(|_| "HTTP 客户端锁失败")?;
         if let Some(http) = cached_client(&cache, &key, Instant::now()) {

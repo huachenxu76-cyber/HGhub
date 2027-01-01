@@ -144,15 +144,30 @@ export function CloseBtn({ onClick }: { onClick: () => void }) {
 export function Img({ src, alt = "", className = "", eager = false, raw = false }: {
   src: string; alt?: string; className?: string; eager?: boolean; raw?: boolean;
 }) {
+  const url = raw ? src : cover(src);
+  const imgRef = useRef<HTMLImageElement>(null);
   const [ok, setOk] = useState(false);
   const [err, setErr] = useState(false);
-  const url = raw ? src : cover(src);
+
+  useEffect(() => {
+    setErr(false);
+    const el = imgRef.current;
+    if (url && el && el.complete && el.naturalWidth > 0) {
+      setOk(true);
+    } else {
+      setOk(false);
+    }
+  }, [url]);
+
   return (
     <div className={`absolute inset-0 overflow-hidden ${className}`}>
       {!ok && !err && <div className="absolute inset-0 shimmer" />}
       {err && <div className="absolute inset-0 bg-s3" />}
-      <img src={url} alt={alt} loading={eager ? "eager" : "lazy"} onLoad={() => setOk(true)} onError={() => setErr(true)}
-        className={`absolute inset-0 w-full h-full object-cover transition-opacity duration-300 ${ok ? "opacity-100" : "opacity-0"}`} draggable={false} />
+      {url && (
+        <img ref={imgRef} src={url} alt={alt} loading={eager ? "eager" : "lazy"} decoding="async"
+          onLoad={() => setOk(true)} onError={() => setErr(true)}
+          className={`absolute inset-0 w-full h-full object-cover transition-opacity duration-200 ${ok ? "opacity-100" : "opacity-0"}`} draggable={false} />
+      )}
     </div>
   );
 }

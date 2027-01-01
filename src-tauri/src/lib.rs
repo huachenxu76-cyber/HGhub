@@ -58,10 +58,18 @@ pub fn run() {
                 let _ = std::fs::create_dir_all(&dir);
                 // 上次选择的线路（设置 → 线路）在启动时恢复
                 net::bind_base(&dir);
+                media::bind_cache_dir(&dir);
                 playback_log::bind(&dir);
                 let state: tauri::State<Api> = app.state();
                 state.session.bind(dir);
             }
+            // 启动瞬间即在后台抢跑预热主线 DNS/HTTP2、首页列表、加密会话与首条视频起播链，与 WebView 初始化并行
+            let origin = net::base();
+            let token = {
+                let state: tauri::State<Api> = app.state();
+                state.session.token(&origin)
+            };
+            api::warm_startup(origin, token);
             // macOS 主窗口在此创建：先按系统红绿灯尺寸算出居中位置（见 macos_titlebar.rs）
             #[cfg(target_os = "macos")]
             macos_titlebar::create_main_window(app)?;
@@ -163,6 +171,7 @@ pub fn run() {
             api::api_post_comments,
             api::api_video,
             api::api_play,
+            api::api_prefetch_play,
             api::api_comments,
             api::api_comment_send,
             api::api_like,

@@ -1,6 +1,6 @@
 [package]
 name = "huangguo-client"
-version = "1.2.3"
+version = "1.2.4"
 description = "HGhub · 黄果短剧客户端"
 authors = ["HGhub"]
 license = "PolyForm-Noncommercial-1.0.0"
@@ -28,6 +28,7 @@ time = { version = "0.3", features = ["formatting"] }
 # 客户端就完全不看 Windows 系统代理（注册表 ProxyEnable/ProxyServer）而直连，
 # 症状正是「浏览器能开官网、HGhub 打不开」。见 src/net.rs 顶部说明。
 reqwest = { version = "0.12", default-features = false, features = [
+  "http2",
   "rustls-tls",
   "system-proxy",
   "gzip",

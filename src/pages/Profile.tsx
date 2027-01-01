@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { api, APP_VERSION, fmt, fmtTime, isMobile, platform } from "../api";
 import type { Detail } from "../types";
 import { useStore } from "../store";
@@ -7,28 +7,46 @@ import { IChevR, IClock, ILogout, ISettings, IStar, IUser } from "../icons";
 
 /* 我的：结构固定（资料卡 + 我的收藏 / 观看历史）。
    收藏与观看记录都存在本地，所以未登录也照常展示；未登录时资料卡本身就是登录入口。 */
-export default function Profile({ wide }: { wide: boolean }) {
+export default function Profile({ wide, active = true }: { wide: boolean; active?: boolean }) {
   const { user, setLoginOpen, logout, history, favs, clearHistory, push } = useStore();
   const [tab, setTab] = useState<"fav" | "history">("fav");
   const [cards, setCards] = useState<Detail[]>([]);
   const [loading, setLoading] = useState(false);
+  const cacheRef = useRef<Map<number, Detail>>(new Map());
 
   const ids = tab === "fav" ? favs : history.map((h) => h.id);
+  const sliceIds = ids.slice(0, 12);
+  const idsKey = sliceIds.join(",");
   /** 观看记录里这条的进度（收藏页没有） */
   const progressOf = (id: number) => (tab === "history" ? history.find((h) => h.id === id) : undefined);
 
   useEffect(() => {
+    // 隐藏在后台时不拉取收藏/历史详情，避免启动瞬间同时发出最多 12 个请求与首页视频抢网。
+    if (!active) return;
     let alive = true;
-    if (!ids.length) { setCards([]); return; }
+    if (!sliceIds.length) { setCards([]); setLoading(false); return; }
+    const missing = sliceIds.filter((id) => !cacheRef.current.has(id));
+    const renderCached = () =>
+      setCards(sliceIds.map((id) => cacheRef.current.get(id)).filter((d): d is Detail => Boolean(d)));
+    if (!missing.length) {
+      renderCached();
+      setLoading(false);
+      return;
+    }
+    renderCached();
     setLoading(true);
-    Promise.allSettled(ids.slice(0, 12).map((id) => api.video(id)))
+    Promise.allSettled(missing.map((id) => api.video(id).then((d) => ({ id, d }))))
       .then((rs) => {
         if (!alive) return;
-        setCards(rs.filter((r) => r.status === "fulfilled").map((r) => (r as PromiseFulfilledResult<Detail>).value));
+        for (const r of rs) {
+          if (r.status === "fulfilled") cacheRef.current.set(r.value.id, r.value.d);
+        }
+        renderCached();
       })
       .finally(() => { if (alive) setLoading(false); });
     return () => { alive = false; };
-  }, [ids.join(",")]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [active, idsKey]);
 
   return (
     <div className="absolute inset-0 bg-bg flex flex-col">

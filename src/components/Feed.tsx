@@ -16,6 +16,7 @@ import {
 
 type Props = {
   videoIds: number[];
+  initialCards?: VideoCard[];
   startIndex?: number;
   title?: string;
   mode: "home" | "context";
@@ -29,7 +30,7 @@ type Props = {
   startTime?: number;
 };
 
-export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind = "video", active, bottomInset, onBack, onNearEnd, startEp, startTime }: Props) {
+export default function Feed({ videoIds, initialCards, startIndex = 0, title = "", mode, kind = "video", active, bottomInset, onBack, onNearEnd, startEp, startTime }: Props) {
   const store = useStore();
   const { isLiked, isFav, toggleLikeLocal, toggleFavLocal, toggleFollowLocal, muted, setMuted, volume, setVolume, toast, addHistory, user, setLoginOpen } = store;
   const isDesktop = !isMobile;
@@ -40,7 +41,13 @@ export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind 
   const [epMap, setEpMap] = useState<Record<number, number>>(() => (startEp ? { [videoIds[startIndex]]: startEp } : {}));
   const [details, setDetails] = useState<Record<number, Detail>>({});
   const [playUrls, setPlayUrls] = useState<Record<string, string>>({});
-  const [cards] = useState<Record<number, VideoCard>>({});
+  const cards = useMemo(() => {
+    const map: Record<number, VideoCard> = {};
+    if (initialCards) {
+      for (const c of initialCards) map[c.id] = c;
+    }
+    return map;
+  }, [initialCards]);
   const [posts, setPosts] = useState<Record<number, Post>>({});
 
   const [time, setTime] = useState(0);
@@ -176,11 +183,11 @@ export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind 
     : {
         title: detail?.title || cards[curId]?.title || "",
         cover: detail?.cover || cards[curId]?.cover || "",
-        desc: detail?.description || "",
-        author: detail?.author?.name || "黄果短剧",
-        authorId: detail?.author?.id || -1,
-        tags: detail?.tags || [],
-        score: detail?.score || 0,
+        desc: detail?.description || cards[curId]?.description || "",
+        author: detail?.author?.name || cards[curId]?.author?.name || "黄果短剧",
+        authorId: detail?.author?.id ?? cards[curId]?.author?.id ?? -1,
+        tags: detail?.tags || cards[curId]?.tags || [],
+        score: detail?.score ?? cards[curId]?.score ?? 0,
         like: detail?.counts?.like ?? cards[curId]?.like_count ?? 0,
         comment: detail?.counts?.comment ?? cards[curId]?.comment_count ?? 0,
         collect: detail?.counts?.collect ?? cards[curId]?.collect_count ?? 0,
@@ -336,17 +343,24 @@ export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind 
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  /* 拉详情（当前 + 邻接预取） */
+  /* 拉详情：优先拉当前条目，邻接条目延后 350ms 预取以免与首帧起播争抢带宽 */
   useEffect(() => {
+    if (kind !== "video") return undefined;
     let alive = true;
-    const need = [videoIds[index], videoIds[index + 1], videoIds[index - 1]].filter(Boolean);
-    need.forEach((id) => {
-      if (details[id]) return;
-      api.video(id).then((d) => { if (alive) setDetails((m) => ({ ...m, [id]: d })); }).catch(() => {});
-    });
-    return () => { alive = false; };
+    const cur = videoIds[index];
+    if (cur && !details[cur]) {
+      api.video(cur).then((d) => { if (alive) setDetails((m) => ({ ...m, [cur]: d })); }).catch(() => {});
+    }
+    const timer = window.setTimeout(() => {
+      if (!alive) return;
+      [videoIds[index + 1], videoIds[index - 1]].filter(Boolean).forEach((id) => {
+        if (details[id]) return;
+        api.video(id).then((d) => { if (alive) setDetails((m) => ({ ...m, [id]: d })); }).catch(() => {});
+      });
+    }, 350);
+    return () => { alive = false; window.clearTimeout(timer); };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [index, videoIds]);
+  }, [kind, index, videoIds]);
 
   /* 吃瓜帖子：直接拿帖子详情（含 video_url） */
   useEffect(() => {
@@ -362,7 +376,7 @@ export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind 
 
   /* 拉播放地址 */
   useEffect(() => {
-    if (!curId) return;
+    if (kind !== "video" || !curId) return;
     if (playUrls[playKey]) return;
     let alive = true;
     api.play(curId, curEp)
@@ -375,7 +389,18 @@ export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind 
       .catch((e) => { if (alive) setErr((e as Error).message || "取播放地址失败"); });
     return () => { alive = false; };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [curId, curEp, playTry]);
+  }, [kind, curId, curEp, playTry]);
+
+  /* 当前视频起播稳定后，后台静默预热下一条视频的播放地址 + HLS 清单与首片 */
+  useEffect(() => {
+    if (!active || kind !== "video" || !playUrl || waiting) return undefined;
+    const nextId = videoIds[index + 1];
+    if (!nextId) return undefined;
+    const timer = window.setTimeout(() => {
+      void api.prefetchPlay(nextId, 1);
+    }, 600);
+    return () => window.clearTimeout(timer);
+  }, [active, kind, playUrl, waiting, index, videoIds]);
 
   /* 切换条目/集数时重置播放与缩放状态 */
   useEffect(() => {
@@ -783,10 +808,10 @@ export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind 
       className={`hg-player-ui absolute inset-0 overflow-hidden bg-black player-root ${controlsLocked ? "is-locked" : ""} ${isDesktop ? "player-surface" : ""} ${theater ? "is-theater" : ""} ${isDesktop && idle ? "is-idle" : ""}`}
       onPointerMove={() => { if (isDesktop) wake(); }}>
       <div className="absolute inset-0" inert={controlsLocked}>
-      {/* 氛围背景（全屏时隐藏，避免透出封面底图） */}
-      {!fs && (
+      {/* 氛围背景（全屏或移动端竖屏视频下隐藏，避免多余高斯模糊合成与重复图片解码） */}
+      {!fs && (isDesktop || isLandscapeVideo) && (
         <div className="absolute inset-0 scale-110 blur-3xl opacity-25 pointer-events-none">
-          {posterUrl && <img src={posterUrl} alt="" className="w-full h-full object-cover" />}
+          {posterUrl && <img src={posterUrl} alt="" decoding="async" className="w-full h-full object-cover" />}
         </div>
       )}
 
@@ -795,6 +820,7 @@ export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind 
         style={{ right: isDesktop && panel ? 372 : 0, transition: "right .3s cubic-bezier(.2,0,0,1)" }}>
         {videoIds.map((vid, i) => {
           const isActive = i === index;
+          const isNearby = Math.abs(i - index) <= 1;
           return (
             <section
               key={vid}
@@ -957,11 +983,13 @@ export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind 
                     </>
                   )}
                 </div>
-              ) : (
+              ) : isNearby ? (
                 <div className="absolute inset-0">
-                  <Img src={cards[vid]?.cover || posts[vid]?.cover || details[vid]?.cover || (isActive ? detail?.cover : "") || ""} eager={Math.abs(i - index) <= 1} />
+                  <Img src={cards[vid]?.cover || posts[vid]?.cover || details[vid]?.cover || (isActive ? detail?.cover : "") || ""} eager />
                   <div className="absolute inset-0" style={{ background: "rgba(0,0,0,.25)" }} />
                 </div>
+              ) : (
+                <div className="absolute inset-0 bg-black" />
               )}
 
               {/* 取不到播放地址时播放器不会创建，错误提示要放在播放器外面，否则只会停在封面 */}

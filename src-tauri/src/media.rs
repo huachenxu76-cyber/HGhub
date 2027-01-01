@@ -9,8 +9,10 @@ use aes::cipher::{BlockDecrypt, KeyInit};
 use aes::Aes128;
 use once_cell::sync::Lazy;
 use percent_encoding::{percent_decode_str, utf8_percent_encode, NON_ALPHANUMERIC};
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, RwLock};
 use tauri::http::{Response, StatusCode};
 
 /// 本平台自定义协议的完整基址。
@@ -34,12 +36,130 @@ static KEY_CACHE: Lazy<Mutex<HashMap<String, (String, Arc<Vec<u8>>)>>> =
     Lazy::new(|| Mutex::new(HashMap::new()));
 static SEG_CACHE: Lazy<Mutex<HashMap<String, (String, Arc<Vec<u8>>)>>> =
     Lazy::new(|| Mutex::new(HashMap::new()));
+static NEXT_SEG: Lazy<Mutex<HashMap<String, String>>> =
+    Lazy::new(|| Mutex::new(HashMap::new()));
+
+type LockMap = Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>;
+static IMG_LOCKS: Lazy<LockMap> = Lazy::new(|| Mutex::new(HashMap::new()));
+static PL_LOCKS: Lazy<LockMap> = Lazy::new(|| Mutex::new(HashMap::new()));
+static SEG_LOCKS: Lazy<LockMap> = Lazy::new(|| Mutex::new(HashMap::new()));
+static IMG_DISK_DIR: Lazy<RwLock<Option<PathBuf>>> = Lazy::new(|| RwLock::new(None));
 
 const IMG_CACHE_MAX: usize = 240;
+const IMG_DISK_MAX: usize = 240;
 const PL_CACHE_MAX: usize = 60;
 const KEY_CACHE_MAX: usize = 120;
 const SEG_CACHE_MAX: usize = 36;
-const SEG_CACHE_MAX_BYTES: usize = 4 * 1024 * 1024;
+const SEG_CACHE_MAX_BYTES: usize = 6 * 1024 * 1024;
+const NEXT_SEG_MAX: usize = 512;
+
+fn spawn_bg<F>(fut: F)
+where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        handle.spawn(fut);
+    } else {
+        tauri::async_runtime::spawn(fut);
+    }
+}
+
+fn inflight_lock(map: &LockMap, key: &str) -> Arc<tokio::sync::Mutex<()>> {
+    let mut g = map.lock().unwrap();
+    if g.len() >= 256 {
+        g.retain(|_, v| Arc::strong_count(v) > 1);
+    }
+    g.entry(key.to_string())
+        .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+        .clone()
+}
+
+/// 绑定封面磁盘缓存目录（应用数据目录/img-cache），重开应用时已看过封面秒出无需重下。
+pub fn bind_cache_dir(app_data_dir: &Path) {
+    let dir = app_data_dir.join("img-cache");
+    let _ = std::fs::create_dir_all(&dir);
+    if let Ok(mut g) = IMG_DISK_DIR.write() {
+        *g = Some(dir);
+    }
+}
+
+/// 封面缓存键：保留 scheme/host/port/path 与非时效查询串，去掉轮换的 `auth_key` 签名参数，
+/// 避免跨页面刷新或重启后重复下载同一张封面。
+fn image_cache_key(raw: &str) -> String {
+    let Ok(mut u) = url::Url::parse(raw) else {
+        return raw.to_string();
+    };
+    let kept: Vec<(String, String)> = u
+        .query_pairs()
+        .filter(|(k, _)| !k.eq_ignore_ascii_case("auth_key"))
+        .map(|(k, v)| (k.into_owned(), v.into_owned()))
+        .collect();
+    if kept.is_empty() {
+        u.set_query(None);
+    } else {
+        let mut ser = url::form_urlencoded::Serializer::new(String::new());
+        for (k, v) in kept {
+            ser.append_pair(&k, &v);
+        }
+        let q = ser.finish();
+        u.set_query(Some(&q));
+    }
+    u.set_fragment(None);
+    u.to_string()
+}
+
+fn disk_cache_path(key: &str) -> Option<PathBuf> {
+    let dir = IMG_DISK_DIR.read().ok()?.clone()?;
+    let digest = Sha256::digest(key.as_bytes());
+    let mut hex = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    Some(dir.join(format!("{hex}.img")))
+}
+
+fn read_disk_image(key: &str) -> Option<Vec<u8>> {
+    let path = disk_cache_path(key)?;
+    let bytes = std::fs::read(path).ok()?;
+    image_kind(&bytes).map(|_| bytes)
+}
+
+fn write_disk_image(key: &str, bytes: &[u8]) {
+    let Some(path) = disk_cache_path(key) else {
+        return;
+    };
+    let tmp = path.with_extension("img.tmp");
+    if std::fs::write(&tmp, bytes).is_ok() {
+        let _ = std::fs::rename(&tmp, &path);
+    }
+    // 超限时清理最旧的一批磁盘封面
+    if let Some(dir) = path.parent() {
+        if let Ok(entries) = std::fs::read_dir(dir) {
+            let mut files: Vec<(std::time::SystemTime, PathBuf)> = entries
+                .flatten()
+                .filter_map(|e| {
+                    let p = e.path();
+                    if p.extension().and_then(|s| s.to_str()) != Some("img") {
+                        return None;
+                    }
+                    let mtime = e
+                        .metadata()
+                        .and_then(|m| m.modified())
+                        .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+                    Some((mtime, p))
+                })
+                .collect();
+            if files.len() > IMG_DISK_MAX + 32 {
+                files.sort_by_key(|(t, _)| *t);
+                let drop_n = files.len().saturating_sub(IMG_DISK_MAX);
+                for (_, old) in files.into_iter().take(drop_n) {
+                    let _ = std::fs::remove_file(old);
+                }
+            }
+        }
+    }
+}
 
 fn cache_put<V: Clone>(map: &Mutex<HashMap<String, V>>, key: String, val: V, max: usize) {
     let mut m = map.lock().unwrap();
@@ -103,11 +223,26 @@ fn image_kind(buf: &[u8]) -> Option<&'static str> {
     None
 }
 
-/// 取封面：命中缓存直接返回，否则下载并按需解密。
+/// 取封面：先过目标策略校验，再查内存/磁盘缓存与并发去重，未命中则下载并按需解密。
 pub async fn load_image(url: &str) -> Result<(String, Arc<Vec<u8>>), String> {
-    if let Some(hit) = IMG_CACHE.lock().unwrap().get(url).cloned() {
+    crate::network_policy::parse_target(url)?;
+    let key = image_cache_key(url);
+    if let Some(hit) = IMG_CACHE.lock().unwrap().get(&key).cloned() {
         let kind = image_kind(&hit).unwrap_or("image/jpeg");
         return Ok((kind.to_string(), hit));
+    }
+    let lock = inflight_lock(&IMG_LOCKS, &key);
+    let _guard = lock.lock().await;
+    if let Some(hit) = IMG_CACHE.lock().unwrap().get(&key).cloned() {
+        let kind = image_kind(&hit).unwrap_or("image/jpeg");
+        return Ok((kind.to_string(), hit));
+    }
+    let disk_key = key.clone();
+    if let Ok(Some(disk_bytes)) = tokio::task::spawn_blocking(move || read_disk_image(&disk_key)).await {
+        let kind = image_kind(&disk_bytes).unwrap_or("image/jpeg").to_string();
+        let arc = Arc::new(disk_bytes);
+        cache_put(&IMG_CACHE, key, arc.clone(), IMG_CACHE_MAX);
+        return Ok((kind, arc));
     }
     let (_, bytes) = fetch_bytes(url).await?;
     let plain = if image_kind(&bytes).is_some() {
@@ -118,8 +253,22 @@ pub async fn load_image(url: &str) -> Result<(String, Arc<Vec<u8>>), String> {
     };
     let kind = image_kind(&plain).unwrap_or("image/jpeg").to_string();
     let arc = Arc::new(plain);
-    cache_put(&IMG_CACHE, url.to_string(), arc.clone(), IMG_CACHE_MAX);
+    cache_put(&IMG_CACHE, key.clone(), arc.clone(), IMG_CACHE_MAX);
+    let save_arc = arc.clone();
+    spawn_bg(async move {
+        let _ = tokio::task::spawn_blocking(move || write_disk_image(&key, &save_arc)).await;
+    });
     Ok((kind, arc))
+}
+
+/// 后台静默预取封面（用于首页首屏/下一条预热）。
+pub fn prefetch_image(url: String) {
+    if url.is_empty() {
+        return;
+    }
+    spawn_bg(async move {
+        let _ = load_image(&url).await;
+    });
 }
 
 /* ───────────────────────── HLS ───────────────────────── */
@@ -191,9 +340,112 @@ fn rewrite_uri_attr(line: &str, prefix: &str) -> String {
     map_uri_attributes(line, |uri| format!("{prefix}/seg?u={}", enc(uri)))
 }
 
-/// 取 m3u8 并把 key / 子列表 / 分片地址改写到本地协议。
+#[derive(Debug, PartialEq, Eq)]
+struct PrefetchPlan {
+    key: Option<String>,
+    segments: Vec<String>,
+}
+
+fn extract_prefetch_plan(base_url: &str, text: &str) -> PrefetchPlan {
+    let mut key = None;
+    let mut segments = Vec::new();
+    for raw in text.trim_start_matches('\u{feff}').lines() {
+        let line = raw.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with("#EXT-X-KEY:") && key.is_none() && line.contains("URI=\"") {
+            let mut found = None;
+            let _ = map_uri_attributes(line, |u| {
+                if found.is_none() && !u.is_empty() {
+                    found = Some(absolutize(base_url, u));
+                }
+                u.to_string()
+            });
+            key = found;
+        } else if !line.starts_with('#') {
+            let abs = absolutize(base_url, line);
+            let lower = abs.split('?').next().unwrap_or(&abs).to_ascii_lowercase();
+            if !lower.ends_with(".m3u8") {
+                segments.push(abs);
+            }
+        }
+    }
+    PrefetchPlan { key, segments }
+}
+
+fn register_next_segments(segments: &[String]) {
+    if segments.len() < 2 {
+        return;
+    }
+    if let Ok(mut map) = NEXT_SEG.lock() {
+        if map.len() + segments.len() > NEXT_SEG_MAX {
+            map.clear();
+        }
+        for pair in segments.windows(2) {
+            map.insert(pair[0].clone(), pair[1].clone());
+        }
+    }
+}
+
+/// 阶段化无竞争预取：先并行拉极小的 AES Key 与首片分片（让首片独占全部下行带宽，首帧最快），
+/// 首片完成后再静默预取第 2 片，并登记相邻分片链供播放期间逐片滚动预取。
+fn register_and_schedule_prefetch(base_url: &str, text: &str) {
+    let plan = extract_prefetch_plan(base_url, text);
+    register_next_segments(&plan.segments);
+    let key = plan.key;
+    let first = plan.segments.first().cloned();
+    let second = plan.segments.get(1).cloned();
+    if key.is_none() && first.is_none() {
+        return;
+    }
+    spawn_bg(async move {
+        match (key, first) {
+            (Some(k), Some(s0)) => {
+                let _ = tokio::join!(load_segment(&k), load_segment(&s0));
+            }
+            (Some(k), None) => {
+                let _ = load_segment(&k).await;
+            }
+            (None, Some(s0)) => {
+                let _ = load_segment(&s0).await;
+            }
+            (None, None) => {}
+        }
+        if let Some(s1) = second {
+            let _ = load_segment(&s1).await;
+        }
+    });
+}
+
+fn prefetch_next_segment_of(current_url: &str) {
+    let next = NEXT_SEG
+        .lock()
+        .ok()
+        .and_then(|map| map.get(current_url).cloned());
+    let Some(next_url) = next else {
+        return;
+    };
+    if SEG_CACHE
+        .lock()
+        .ok()
+        .is_some_and(|c| c.contains_key(&next_url))
+    {
+        return;
+    }
+    spawn_bg(async move {
+        let _ = load_segment(&next_url).await;
+    });
+}
+
+/// 取 m3u8 并把 key / 子列表 / 分片地址改写到本地协议；同时按阶段预取 AES Key 与首片分片。
 pub async fn load_playlist(url: &str, prefix: &str) -> Result<Arc<String>, String> {
     let cache_key = format!("{prefix}|{url}");
+    if let Some(hit) = PL_CACHE.lock().unwrap().get(&cache_key).cloned() {
+        return Ok(hit);
+    }
+    let lock = inflight_lock(&PL_LOCKS, &cache_key);
+    let _guard = lock.lock().await;
     if let Some(hit) = PL_CACHE.lock().unwrap().get(&cache_key).cloned() {
         return Ok(hit);
     }
@@ -204,7 +456,18 @@ pub async fn load_playlist(url: &str, prefix: &str) -> Result<Arc<String>, Strin
     }
     let arc = Arc::new(rewrite_playlist(url, text, prefix));
     cache_put(&PL_CACHE, cache_key, arc.clone(), PL_CACHE_MAX);
+    register_and_schedule_prefetch(url, text);
     Ok(arc)
+}
+
+/// 后台静默预取 m3u8 清单（会连带预取 AES Key 与首片视频分片）。
+pub fn prefetch_playlist(url: String) {
+    if url.is_empty() {
+        return;
+    }
+    spawn_bg(async move {
+        let _ = load_playlist(&url, LOCAL_ORIGIN).await;
+    });
 }
 
 fn rewrite_playlist(url: &str, text: &str, prefix: &str) -> String {
@@ -259,8 +522,16 @@ fn absolutize_uri_in_attr(base: &str, line: &str) -> String {
     map_uri_attributes(line, |uri| absolutize(base, uri))
 }
 
-/// 加载分片或 AES Key（带内存缓存，避免拖动进度条时重复拉取同一 Key 或分片导致卡顿）。
+/// 加载分片或 AES Key（带内存缓存与并发去重，避免预取与播放器重复下载同一分片）。
 pub async fn load_segment(url: &str) -> Result<(Option<String>, Arc<Vec<u8>>), String> {
+    if let Some((ctype, hit)) = KEY_CACHE.lock().unwrap().get(url).cloned() {
+        return Ok((Some(ctype), hit));
+    }
+    if let Some((ctype, hit)) = SEG_CACHE.lock().unwrap().get(url).cloned() {
+        return Ok((Some(ctype), hit));
+    }
+    let lock = inflight_lock(&SEG_LOCKS, url);
+    let _guard = lock.lock().await;
     if let Some((ctype, hit)) = KEY_CACHE.lock().unwrap().get(url).cloned() {
         return Ok((Some(ctype), hit));
     }
@@ -288,12 +559,20 @@ pub async fn load_segment(url: &str) -> Result<(Option<String>, Arc<Vec<u8>>), S
     Ok((Some(mime), arc))
 }
 
-/// 清空封面 / 播放列表 / 分片内存缓存
+/// 清空封面（含磁盘缓存）/ 播放列表 / 分片内存缓存
 pub fn clear_caches() {
     if let Ok(mut g) = IMG_CACHE.lock() { g.clear(); }
     if let Ok(mut g) = PL_CACHE.lock() { g.clear(); }
     if let Ok(mut g) = KEY_CACHE.lock() { g.clear(); }
     if let Ok(mut g) = SEG_CACHE.lock() { g.clear(); }
+    if let Ok(mut g) = NEXT_SEG.lock() { g.clear(); }
+    if let Some(dir) = IMG_DISK_DIR.read().ok().and_then(|g| g.clone()) {
+        if let Ok(entries) = std::fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    }
 }
 
 /* ───────────────────────── 协议响应 ───────────────────────── */
@@ -312,6 +591,12 @@ fn respond(status: u16, ctype: &str, body: Vec<u8>, cache: &str) -> Response<Vec
         .unwrap_or_else(|_| Response::new(Vec::new()))
 }
 
+fn is_playlist_payload(ctype: Option<&str>, bytes: &[u8]) -> bool {
+    ctype.is_some_and(|t| t.to_ascii_lowercase().contains("mpegurl"))
+        || bytes.starts_with(b"#EXTM3U")
+        || bytes.starts_with(b"\xef\xbb\xbf#EXTM3U")
+}
+
 /// 主清单的子清单也经 /seg 返回：必须继续改写，不能把内层 URL 原样交给播放器。
 fn segment_response(
     target: &str,
@@ -319,10 +604,7 @@ fn segment_response(
     bytes: Vec<u8>,
     origin: &str,
 ) -> Response<Vec<u8>> {
-    let playlist = ctype.is_some_and(|t| t.to_ascii_lowercase().contains("mpegurl"))
-        || bytes.starts_with(b"#EXTM3U")
-        || bytes.starts_with(b"\xef\xbb\xbf#EXTM3U");
-    if playlist {
+    if is_playlist_payload(ctype, &bytes) {
         return match std::str::from_utf8(&bytes) {
             Ok(text) => respond(
                 200,
@@ -391,6 +673,13 @@ pub async fn handle(path: &str, query: &str, origin: &str) -> Response<Vec<u8>> 
         },
         "/seg" => match load_segment(&target).await {
             Ok((ctype, bytes)) => {
+                if is_playlist_payload(ctype.as_deref(), &bytes) {
+                    if let Ok(text) = std::str::from_utf8(&bytes) {
+                        register_and_schedule_prefetch(&target, text);
+                    }
+                } else {
+                    prefetch_next_segment_of(&target);
+                }
                 segment_response(&target, ctype.as_deref(), bytes.as_ref().clone(), origin)
             }
             Err(e) => respond(502, "text/plain", e.into_bytes(), "no-store"),
@@ -564,6 +853,51 @@ mod tests {
         let stripped = strip_padding(decrypted);
         assert_eq!(stripped, plain);
         assert_eq!(image_kind(&stripped), Some("image/jpeg"));
+    }
+
+    #[test]
+    fn image_cache_key_strips_rotating_auth_key_only() {
+        let a = "https://pic.efzstic.cn/upload_01/a.jpg?auth_key=111-0-0-aaa";
+        let b = "https://pic.efzstic.cn/upload_01/a.jpg?auth_key=222-0-0-bbb";
+        assert_eq!(image_cache_key(a), "https://pic.efzstic.cn/upload_01/a.jpg");
+        assert_eq!(image_cache_key(a), image_cache_key(b));
+        let c = "https://pic.efzstic.cn/upload_01/a.jpg?w=480&auth_key=333";
+        assert_eq!(image_cache_key(c), "https://pic.efzstic.cn/upload_01/a.jpg?w=480");
+    }
+
+    #[test]
+    fn prefetch_plan_extracts_key_and_ordered_segments_skipping_nested_playlists() {
+        let base = "https://cdn.example/videos5/abc/index.m3u8?auth_key=1";
+        let text = "#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI=\"enc.key?k=1\"\n#EXTINF:4,\nseg0.ts?k=1\n#EXTINF:4,\nseg1.ts?k=1\n#EXTINF:4,\nseg2.ts?k=1\n";
+        let plan = extract_prefetch_plan(base, text);
+        assert_eq!(
+            plan.key.as_deref(),
+            Some("https://cdn.example/videos5/abc/enc.key?k=1")
+        );
+        assert_eq!(
+            plan.segments,
+            vec![
+                "https://cdn.example/videos5/abc/seg0.ts?k=1",
+                "https://cdn.example/videos5/abc/seg1.ts?k=1",
+                "https://cdn.example/videos5/abc/seg2.ts?k=1",
+            ]
+        );
+        register_next_segments(&plan.segments);
+        {
+            let map = NEXT_SEG.lock().unwrap();
+            assert_eq!(
+                map.get("https://cdn.example/videos5/abc/seg0.ts?k=1").map(String::as_str),
+                Some("https://cdn.example/videos5/abc/seg1.ts?k=1")
+            );
+            assert_eq!(
+                map.get("https://cdn.example/videos5/abc/seg1.ts?k=1").map(String::as_str),
+                Some("https://cdn.example/videos5/abc/seg2.ts?k=1")
+            );
+            assert!(!map.contains_key("https://cdn.example/videos5/abc/seg2.ts?k=1"));
+        }
+        let master = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1000\n720p/list.m3u8\n";
+        let master_plan = extract_prefetch_plan(base, master);
+        assert!(master_plan.key.is_none() && master_plan.segments.is_empty());
     }
 
     /// 联网测试：默认跳过。封面地址带时效签名，不能硬编码进仓库，
